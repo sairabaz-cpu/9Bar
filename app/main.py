@@ -98,3 +98,12 @@ async def get_order(order_uuid: str):
         return await client().get_order(settings.store_uuid, order_uuid)
     except RestoAPIError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
+if __name__ == "__main__":
+    import uvicorn
+    import os
+
+    uvicorn.run(
+        "app.main:app",
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", "8000"))
+    )
