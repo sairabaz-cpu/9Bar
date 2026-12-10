@@ -1,0 +1,14 @@
+import os
+from dataclasses import dataclass
+
+@dataclass
+class Settings:
+    resto_base_url: str = os.getenv(
+        "RESTO_BASE_URL",
+        "https://resto.evotor.tech/api/3rdparty"
+    )
+    resto_api_token: str = os.getenv("RESTO_API_TOKEN", "")
+    store_uuid: str = os.getenv("RESTO_STORE_UUID", "")
+    app_secret: str = os.getenv("APP_SECRET", "")
+
+settings = Settings()
