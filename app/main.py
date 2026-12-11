@@ -5,6 +5,9 @@ from app.config import settings
 from app.resto_client import RestoClient, RestoAPIError
 
 app = FastAPI(title="9Bar Online API", version="0.1.0")
+@app.get("/")
+async def root():
+    return {"status": "ok", "message": "9Bar API работает"}
 
 def client():
     try:
