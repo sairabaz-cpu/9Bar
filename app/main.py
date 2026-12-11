@@ -1,13 +1,16 @@
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from datetime import datetime
+from uuid import uuid4
 from typing import List
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field, field_validator
 
 from app.config import settings
 from app.resto_client import RestoClient, RestoAPIError
 from app.admin_catalog import router as admin_router, filter_public_catalog
 from app.miniapp import router as miniapp_router
 
-app = FastAPI(title="9Bar Online API", version="0.3.0")
+app = FastAPI(title="9Bar Online API", version="0.4.0")
 app.include_router(admin_router)
 app.include_router(miniapp_router)
 
@@ -48,46 +51,103 @@ async def get_menu():
     return filter_public_catalog(raw or [])
 
 
-class OrderPosition(BaseModel):
-    product_uuid: str
-    product_name: str
-    price: float = Field(ge=0)
-    quantity: float = Field(gt=0)
-    priceWithDiscount: float | None = Field(default=None, ge=0)
+class CartPosition(BaseModel):
+    product_uuid: str = Field(min_length=1, max_length=100)
+    quantity: float = Field(gt=0, le=50)
 
 
-class CreateOrderRequest(BaseModel):
-    external_id: str
-    phone: str
-    positions: List[OrderPosition] = Field(min_length=1)
-    comment: str | None = None
+class OrderPreviewRequest(BaseModel):
+    customer_name: str = Field(min_length=1, max_length=80)
+    phone: str = Field(min_length=7, max_length=30)
+    pickup_time: str = Field(min_length=10, max_length=50)
+    positions: List[CartPosition] = Field(min_length=1, max_length=100)
+
+    @field_validator("customer_name", "phone", "pickup_time")
+    @classmethod
+    def strip_values(cls, value: str) -> str:
+        return value.strip()
 
 
-@app.post("/orders")
-async def create_order(body: CreateOrderRequest):
+@app.post("/orders/preview")
+async def preview_order(body: OrderPreviewRequest):
+    """Safely validate and prepare an order; this endpoint NEVER sends it to Resto."""
     if not settings.store_uuid:
         raise HTTPException(status_code=503, detail="RESTO_STORE_UUID не настроен")
-    positions = []
-    for p in body.positions:
-        positions.append({
-            "product_uuid": p.product_uuid,
-            "product_name": p.product_name,
-            "price": p.price,
-            "priceWithDiscount": p.priceWithDiscount if p.priceWithDiscount is not None else p.price,
-            "quantity": p.quantity,
-        })
-    payload = {
-        "id": body.external_id,
-        "contacts": {"phone": body.phone},
-        "positions": positions,
-        "state": "new",
-    }
-    if body.comment:
-        payload["comment"] = body.comment
+
     try:
-        return await client().create_order(settings.store_uuid, payload)
+        datetime.fromisoformat(body.pickup_time.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Некорректное время самовывоза")
+
+    if not body.customer_name:
+        raise HTTPException(status_code=422, detail="Укажите имя")
+    if len("".join(ch for ch in body.phone if ch.isdigit())) < 7:
+        raise HTTPException(status_code=422, detail="Проверьте номер телефона")
+
+    try:
+        raw = await client().menu(settings.store_uuid)
     except RestoAPIError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
+
+    # Only products explicitly enabled in the admin panel and currently sellable.
+    public_catalog = filter_public_catalog(raw or [])
+    available = {
+        str(item.get("uuid")): item
+        for item in public_catalog
+        if item.get("group") is not True and item.get("uuid")
+    }
+
+    normalized = []
+    total = 0.0
+    for position in body.positions:
+        product = available.get(position.product_uuid)
+        if not product:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Товар {position.product_uuid} больше недоступен. Обновите меню.",
+            )
+        try:
+            price = float(product.get("price"))
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=502,
+                detail=f"У товара {product.get('name') or position.product_uuid} некорректная цена.",
+            )
+        if price < 0:
+            raise HTTPException(status_code=502, detail="Некорректная цена товара")
+
+        line_total = round(price * position.quantity, 2)
+        total = round(total + line_total, 2)
+        normalized.append({
+            "product_uuid": str(product["uuid"]),
+            "product_name": product.get("name") or product.get("fullname") or "Товар",
+            "price": price,
+            "priceWithDiscount": price,
+            "quantity": position.quantity,
+        })
+
+    # The documented API schema has phone and comment, but no dedicated
+    # customer-name or pickup-time fields, so keep them in the comment.
+    comment = (
+        f"Заказ через 9Bar Online. Имя: {body.customer_name}. "
+        f"Самовывоз: {body.pickup_time}."
+    )
+    payload = {
+        "id": str(uuid4()),
+        "contacts": {"phone": body.phone},
+        "positions": normalized,
+        "state": "new",
+        "comment": comment,
+    }
+
+    return {
+        "valid": True,
+        "sent": False,
+        "message": "Проверка пройдена. Заказ пока НЕ отправлен в «Мой Ресторан».",
+        "total": total,
+        "items_count": len(normalized),
+        "prepared_order": payload,
+    }
 
 
 @app.get("/orders/{order_uuid}")
