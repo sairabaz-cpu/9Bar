@@ -22,23 +22,58 @@ section{padding-top:12px;scroll-margin-top:145px}h2{font-size:19px;margin:8px 0 
 .info{flex:1;min-width:0}.name{font-size:15px;font-weight:600;line-height:1.3}
 .bottom{display:flex;justify-content:space-between;align-items:center;margin-top:10px}.price{font-weight:700;font-size:14px}
 .add{height:35px;min-width:40px;border:0;border-radius:20px;background:#111;color:white;font-size:20px}
-.cart{position:fixed;bottom:0;left:0;right:0;padding:12px 16px calc(12px + env(safe-area-inset-bottom));background:#fff;border-top:1px solid #eee}
-.cart button{display:flex;justify-content:space-between;width:100%;max-width:688px;margin:auto;padding:16px;border:0;border-radius:9px;background:#111;color:#fff;font-weight:700}
+.cart-bar{position:fixed;bottom:0;left:0;right:0;padding:12px 16px calc(12px + env(safe-area-inset-bottom));background:#fff;border-top:1px solid #eee;z-index:8}
+.cart-bar button{display:flex;justify-content:space-between;width:100%;max-width:688px;margin:auto;padding:16px;border:0;border-radius:9px;background:#111;color:#fff;font-weight:700}
+.overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.48);z-index:20;align-items:flex-end;justify-content:center}
+.overlay.open{display:flex}.sheet{width:100%;max-width:720px;max-height:88vh;overflow:auto;background:#fff;border-radius:18px 18px 0 0;padding:20px 18px calc(22px + env(safe-area-inset-bottom));animation:rise .18s ease-out}
+@keyframes rise{from{transform:translateY(24px);opacity:.7}to{transform:translateY(0);opacity:1}}
+.sheet-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}.sheet h2{font-size:22px;margin:0}
+.close{border:0;background:#f1f1f1;border-radius:50%;width:36px;height:36px;font-size:22px;line-height:1}
+.empty{padding:28px 8px;text-align:center;color:#777;font-size:14px}
+.cart-line{display:flex;gap:12px;align-items:center;padding:14px 0;border-bottom:1px solid #eee}
+.line-info{flex:1;min-width:0}.line-name{font-size:14px;font-weight:600;line-height:1.35}.line-price{font-size:13px;color:#666;margin-top:5px}
+.controls{display:flex;align-items:center;gap:10px}.qty-btn{width:32px;height:32px;border:0;border-radius:50%;background:#f0f0f0;font-size:19px}.qty{min-width:16px;text-align:center;font-weight:700}.remove{border:0;background:transparent;color:#888;font-size:12px;padding:6px 0;margin-top:5px}
+.total-row{display:flex;justify-content:space-between;align-items:center;padding:18px 0;font-size:17px;font-weight:700}
+.checkout-note{padding:12px;border-radius:8px;background:#f5f5f5;color:#666;font-size:13px;line-height:1.45}
+@media(min-width:600px){.overlay{align-items:center;padding:20px}.sheet{border-radius:16px;max-height:80vh}}
 </style></head><body>
 <header><div class="brand">9Bar</div><div class="sub">кофе и не только</div></header>
 <main><div id="notice">Загружаем меню…</div><nav id="cats"></nav><div id="menu"></div></main>
-<div class="cart"><button id="cartBtn"><span id="cartCount">Корзина · 0</span><span id="cartSum">0 ₽</span></button></div>
+<div class="cart-bar"><button id="cartBtn" type="button"><span id="cartCount">Корзина · 0</span><span id="cartSum">0 ₽</span></button></div>
+<div class="overlay" id="cartOverlay" aria-hidden="true">
+ <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="cartTitle">
+  <div class="sheet-head"><h2 id="cartTitle">Ваша корзина</h2><button class="close" id="closeCart" type="button" aria-label="Закрыть">×</button></div>
+  <div id="cartItems"></div>
+  <div class="total-row"><span>Итого</span><span id="modalTotal">0 ₽</span></div>
+  <div class="checkout-note">Оформление заказа и выбор времени самовывоза подключим следующим этапом. Сейчас корзина позволяет проверить состав и сумму заказа.</div>
+ </section>
+</div>
 <script>
 let cart={}, products={};
-const money=n=>new Intl.NumberFormat('ru-RU',{maximumFractionDigits:0}).format(Number(n)||0)+' ₽';
+const money=n=>new Intl.NumberFormat('ru-RU',{maximumFractionDigits:2}).format(Number(n)||0)+' ₽';
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function cartCount(){return Object.values(cart).reduce((a,b)=>a+b,0)}
+function cartSum(){return Object.entries(cart).reduce((a,[id,q])=>a+(Number(products[id]?.price)||0)*q,0)}
 function updateCart(){
- const count=Object.values(cart).reduce((a,b)=>a+b,0);
- const sum=Object.entries(cart).reduce((a,[id,q])=>a+(Number(products[id]?.price)||0)*q,0);
- document.querySelector('#cartCount').textContent='Корзина · '+count;
- document.querySelector('#cartSum').textContent=money(sum);
+ document.querySelector('#cartCount').textContent='Корзина · '+cartCount();
+ document.querySelector('#cartSum').textContent=money(cartSum());
+ document.querySelector('#modalTotal').textContent=money(cartSum());
+ document.querySelectorAll('[data-id]').forEach(b=>{const q=cart[b.dataset.id]||0;b.textContent=q||'+';});
 }
-function add(id){cart[id]=(cart[id]||0)+1;updateCart();const b=document.querySelector('[data-id="'+CSS.escape(id)+'"]');if(b)b.textContent=cart[id];}
+function add(id){cart[id]=(cart[id]||0)+1;updateCart();}
+function changeQty(id,delta){if(!products[id])return;cart[id]=(cart[id]||0)+delta;if(cart[id]<=0)delete cart[id];updateCart();renderCart();}
+function removeItem(id){delete cart[id];updateCart();renderCart();}
+function renderCart(){
+ const host=document.querySelector('#cartItems');
+ const ids=Object.keys(cart).filter(id=>cart[id]>0&&products[id]);
+ if(!ids.length){host.innerHTML='<div class="empty">Корзина пока пустая.<br>Добавьте напитки из меню.</div>';return;}
+ host.innerHTML=ids.map(id=>{const p=products[id],q=cart[id],price=Number(p.price)||0;return '<div class="cart-line"><div class="line-info"><div class="line-name">'+esc(p.name||p.fullname||'Товар')+'</div><div class="line-price">'+money(price)+' × '+q+' = <b>'+money(price*q)+'</b></div><button class="remove" type="button" data-remove="'+esc(id)+'">Удалить</button></div><div class="controls"><button class="qty-btn" type="button" data-minus="'+esc(id)+'" aria-label="Уменьшить">−</button><span class="qty">'+q+'</span><button class="qty-btn" type="button" data-plus="'+esc(id)+'" aria-label="Увеличить">+</button></div></div>';}).join('');
+ host.querySelectorAll('[data-minus]').forEach(b=>b.onclick=()=>changeQty(b.dataset.minus,-1));
+ host.querySelectorAll('[data-plus]').forEach(b=>b.onclick=()=>changeQty(b.dataset.plus,1));
+ host.querySelectorAll('[data-remove]').forEach(b=>b.onclick=()=>removeItem(b.dataset.remove));
+}
+function openCart(){renderCart();document.querySelector('#cartOverlay').classList.add('open');document.querySelector('#cartOverlay').setAttribute('aria-hidden','false');document.body.style.overflow='hidden';}
+function closeCart(){document.querySelector('#cartOverlay').classList.remove('open');document.querySelector('#cartOverlay').setAttribute('aria-hidden','true');document.body.style.overflow='';}
 function render(data){
  const groups=data.filter(x=>x.group===true), goods=data.filter(x=>x.group!==true);
  products=Object.fromEntries(goods.map(p=>[String(p.uuid),p]));
@@ -53,21 +88,21 @@ function render(data){
  });
  const visible=groups.filter(g=>grouped.get(String(g.uuid))?.length);
  document.querySelector('#cats').innerHTML=visible.map((g,i)=>'<button class="chip '+(!i?'active':'')+'" data-go="'+esc(g.uuid)+'">'+esc(g.name)+'</button>').join('');
- document.querySelector('#menu').innerHTML=visible.map(g=>'<section id="cat-'+esc(g.uuid)+'"><h2>'+esc(g.name)+'</h2>'+
- grouped.get(String(g.uuid)).map(p=>'<article class="item">'+(p.image_url?'<img src="'+esc(p.image_url)+'" alt="" loading="lazy">':'')+
- '<div class="info"><div class="name">'+esc(p.name||p.fullname||'Товар')+'</div><div class="bottom"><span class="price">'+money(p.price)+'</span><button class="add" data-id="'+esc(p.uuid)+'">+</button></div></div></article>').join('')+'</section>').join('');
+ document.querySelector('#menu').innerHTML=visible.map(g=>'<section id="cat-'+esc(g.uuid)+'"><h2>'+esc(g.name)+'</h2>'+grouped.get(String(g.uuid)).map(p=>'<article class="item">'+(p.image_url?'<img src="'+esc(p.image_url)+'" alt="" loading="lazy">':'')+'<div class="info"><div class="name">'+esc(p.name||p.fullname||'Товар')+'</div><div class="bottom"><span class="price">'+money(p.price)+'</span><button class="add" type="button" data-id="'+esc(p.uuid)+'">+</button></div></div></article>').join('')+'</section>').join('');
  if(!visible.length){document.querySelector('#notice').textContent='Нет доступных товаров. Проверьте выбор в админ-панели.';return;}
  document.querySelector('#notice').remove();
  document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>{document.querySelector('#cat-'+CSS.escape(b.dataset.go)).scrollIntoView({behavior:'smooth'});document.querySelectorAll('.chip').forEach(x=>x.classList.toggle('active',x===b));});
  document.querySelectorAll('[data-id]').forEach(b=>b.onclick=()=>add(b.dataset.id));
+ updateCart();
 }
-async function load(){
- try{const r=await fetch('/integration/resto/menu');if(!r.ok)throw Error('HTTP '+r.status);const d=await r.json();render(Array.isArray(d)?d:[]);}
- catch(e){document.querySelector('#notice').textContent='Не удалось загрузить меню ('+e.message+'). Обновите страницу.';}
-}
-document.querySelector('#cartBtn').onclick=()=>alert(Object.values(cart).some(Boolean)?'Корзина работает. Оформление заказа подключим следующим этапом.':'Добавьте товары в корзину.');
+async function load(){try{const r=await fetch('/integration/resto/menu');if(!r.ok)throw Error('HTTP '+r.status);const d=await r.json();render(Array.isArray(d)?d:[]);}catch(e){document.querySelector('#notice').textContent='Не удалось загрузить меню ('+e.message+'). Обновите страницу.';}}
+document.querySelector('#cartBtn').onclick=openCart;
+document.querySelector('#closeCart').onclick=closeCart;
+document.querySelector('#cartOverlay').addEventListener('click',e=>{if(e.target.id==='cartOverlay')closeCart();});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeCart();});
 load();
 </script></body></html>"""
+
 
 @router.get("/app", response_class=HTMLResponse)
 async def miniapp_page():
