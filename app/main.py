@@ -5,9 +5,11 @@ from typing import List
 from app.config import settings
 from app.resto_client import RestoClient, RestoAPIError
 from app.admin_catalog import router as admin_router, filter_public_catalog
+from app.miniapp import router as miniapp_router
 
-app = FastAPI(title="9Bar Online API", version="0.2.0")
+app = FastAPI(title="9Bar Online API", version="0.3.0")
 app.include_router(admin_router)
+app.include_router(miniapp_router)
 
 
 @app.get("/")
@@ -43,7 +45,6 @@ async def get_menu():
         raw = await client().menu(settings.store_uuid)
     except RestoAPIError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
-    # В клиентский каталог попадают только выбранные в админ-панели позиции.
     return filter_public_catalog(raw or [])
 
 
@@ -66,19 +67,15 @@ class CreateOrderRequest(BaseModel):
 async def create_order(body: CreateOrderRequest):
     if not settings.store_uuid:
         raise HTTPException(status_code=503, detail="RESTO_STORE_UUID не настроен")
-
     positions = []
     for p in body.positions:
         positions.append({
             "product_uuid": p.product_uuid,
             "product_name": p.product_name,
             "price": p.price,
-            "priceWithDiscount": (
-                p.priceWithDiscount if p.priceWithDiscount is not None else p.price
-            ),
+            "priceWithDiscount": p.priceWithDiscount if p.priceWithDiscount is not None else p.price,
             "quantity": p.quantity,
         })
-
     payload = {
         "id": body.external_id,
         "contacts": {"phone": body.phone},
@@ -87,7 +84,6 @@ async def create_order(body: CreateOrderRequest):
     }
     if body.comment:
         payload["comment"] = body.comment
-
     try:
         return await client().create_order(settings.store_uuid, payload)
     except RestoAPIError as exc:
