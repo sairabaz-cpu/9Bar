@@ -127,21 +127,104 @@ document.querySelector('#goCheckout').onclick=showCheckoutView;
 document.querySelector('#backToCart').onclick=showCartView;
 document.querySelector('#cartOverlay').addEventListener('click',e=>{if(e.target.id==='cartOverlay')closeCart();});
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeCart();});
-document.querySelector('#checkoutForm').addEventListener('submit',e=>{
+document.querySelector('#checkoutForm').addEventListener('submit', async e => {
  e.preventDefault();
- const name=document.querySelector('#customerName').value.trim();
- const phone=document.querySelector('#customerPhone').value.trim();
- const pickup=document.querySelector('#pickupTime').value;
- const error=document.querySelector('#checkoutError');
- const success=document.querySelector('#checkoutSuccess');
- error.style.display='none';success.style.display='none';
- if(!name||!phone||!pickup){error.textContent='Заполните все обязательные поля.';error.style.display='block';return;}
- if(phone.replace(/\D/g,'').length<7){error.textContent='Проверьте номер телефона.';error.style.display='block';return;}
- if(new Date(pickup).getTime()<Date.now()){error.textContent='Выберите время в будущем.';error.style.display='block';return;}
- const date=new Date(pickup);
- const dateText=new Intl.DateTimeFormat('ru-RU',{dateStyle:'short',timeStyle:'short'}).format(date);
- success.textContent='Данные заполнены. Имя: '+name+'. Телефон: '+phone+'. Самовывоз: '+dateText+'. Состав заказа: '+cartCount()+' шт., на сумму '+money(cartSum())+'. Пока заказ не отправлен в кофейню — подключение безопасной проверки и отправки будет следующим этапом.';
- success.style.display='block';
+
+ const form = e.currentTarget;
+ const submit = form.querySelector('button[type="submit"]');
+ const name = document.querySelector('#customerName').value.trim();
+ const phone = document.querySelector('#customerPhone').value.trim();
+ const pickup = document.querySelector('#pickupTime').value;
+ const error = document.querySelector('#checkoutError');
+ const success = document.querySelector('#checkoutSuccess');
+
+ error.style.display = 'none';
+ success.style.display = 'none';
+
+ if (!name || !phone || !pickup) {
+  error.textContent = 'Заполните все обязательные поля.';
+  error.style.display = 'block';
+  return;
+ }
+
+ if (phone.replace(/\D/g, '').length < 7) {
+  error.textContent = 'Проверьте номер телефона.';
+  error.style.display = 'block';
+  return;
+ }
+
+ if (new Date(pickup).getTime() < Date.now()) {
+  error.textContent = 'Выберите время в будущем.';
+  error.style.display = 'block';
+  return;
+ }
+
+ if (!cartCount()) {
+  error.textContent = 'Корзина пуста.';
+  error.style.display = 'block';
+  return;
+ }
+
+ const positions = Object.entries(cart)
+  .filter(([id, q]) => q > 0 && products[id])
+  .map(([id, q]) => ({
+   product_uuid: id,
+   quantity: q
+  }));
+
+ submit.disabled = true;
+ submit.textContent = 'Проверяем…';
+
+ try {
+  const response = await fetch('/orders/preview', {
+   method: 'POST',
+   headers: {'Content-Type': 'application/json'},
+   body: JSON.stringify({
+    customer_name: name,
+    phone: phone,
+    pickup_time: pickup,
+    positions: positions
+   })
+  });
+
+  const result = await response.json();
+
+  if (!response.ok) {
+   throw new Error(result.detail || 'Ошибка сервера');
+  }
+
+  if (result.valid !== true || result.sent !== false) {
+   throw new Error('Проверка заказа не подтверждена.');
+  }
+
+  const dateText = new Intl.DateTimeFormat('ru-RU', {
+   dateStyle: 'short',
+   timeStyle: 'short'
+  }).format(new Date(pickup));
+
+  const lines = (result.prepared_order.positions || [])
+   .map(p => esc(p.product_name) + ' — ' +
+    p.quantity + ' × ' + money(p.price))
+   .join('; ');
+
+  success.innerHTML =
+   '<b>Проверка пройдена!</b><br>' +
+   'Имя: ' + esc(name) + '<br>' +
+   'Самовывоз: ' + esc(dateText) + '<br>' +
+   lines + '<br>' +
+   '<b>Итого по серверу: ' + money(result.total) + '</b><br><br>' +
+   'Заказ пока НЕ отправлен в «Мой Ресторан».';
+
+  success.style.display = 'block';
+
+ } catch (err) {
+  error.textContent = 'Не удалось проверить заказ: ' + err.message;
+  error.style.display = 'block';
+
+ } finally {
+  submit.disabled = false;
+  submit.textContent = 'Проверить заказ';
+ }
 });
 load();
 </script></body></html>"""
