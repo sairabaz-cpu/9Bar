@@ -1,6 +1,8 @@
 from datetime import datetime
 from uuid import uuid4
 from typing import List
+from contextlib import asynccontextmanager
+from app.order_store import ensure_schema
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator
