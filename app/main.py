@@ -12,7 +12,19 @@ from app.resto_client import RestoClient, RestoAPIError
 from app.admin_catalog import router as admin_router, filter_public_catalog
 from app.miniapp import router as miniapp_router
 
-app = FastAPI(title="9Bar Online API", version="0.4.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    ensure_schema()
+    print("SQLite: таблица order_attempts готова")
+    yield
+
+
+app = FastAPI(
+    title="9Bar Online API",
+    version="0.5.0",
+    lifespan=lifespan
+)
+
 app.include_router(admin_router)
 app.include_router(miniapp_router)
 
