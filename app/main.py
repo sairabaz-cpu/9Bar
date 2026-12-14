@@ -86,47 +86,58 @@ class OrderPreviewRequest(BaseModel):
 @app.post("/orders/preview")
 async def preview_order(body: OrderPreviewRequest):
     """Safely validate and prepare an order; this endpoint NEVER sends it to Resto."""
+
     if not settings.store_uuid:
-        raise HTTPException(status_code=503, detail="RESTO_STORE_UUID не настроен")
+        raise HTTPException(
+            status_code=503,
+            detail="RESTO_STORE_UUID не настроен"
+        )
 
     moscow_tz = ZoneInfo("Europe/Moscow")
 
-try:
-    pickup_dt = datetime.fromisoformat(
-        body.pickup_time.replace("Z", "+00:00")
-    )
+    try:
+        pickup_dt = datetime.fromisoformat(
+            body.pickup_time.replace("Z", "+00:00")
+        )
 
-    if pickup_dt.tzinfo is None:
-        pickup_dt = pickup_dt.replace(tzinfo=moscow_tz)
-    else:
-        pickup_dt = pickup_dt.astimezone(moscow_tz)
+        if pickup_dt.tzinfo is None:
+            pickup_dt = pickup_dt.replace(tzinfo=moscow_tz)
+        else:
+            pickup_dt = pickup_dt.astimezone(moscow_tz)
 
-except ValueError:
-    raise HTTPException(
-        status_code=422,
-        detail="Некорректное время самовывоза"
-    )
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail="Некорректное время самовывоза"
+        )
 
-if pickup_dt <= datetime.now(moscow_tz):
-    raise HTTPException(
-        status_code=422,
-        detail="Время самовывоза должно быть в будущем"
-    )
+    if pickup_dt <= datetime.now(moscow_tz):
+        raise HTTPException(
+            status_code=422,
+            detail="Время самовывоза должно быть в будущем"
+        )
 
-pickup_time_moscow = pickup_dt.isoformat(timespec="minutes")
+    pickup_time_moscow = pickup_dt.isoformat(timespec="minutes")
 
     if not body.customer_name:
-        raise HTTPException(status_code=422, detail="Укажите имя")
+        raise HTTPException(
+            status_code=422,
+            detail="Укажите имя"
+        )
+
     if len("".join(ch for ch in body.phone if ch.isdigit())) < 7:
-        raise HTTPException(status_code=422, detail="Проверьте номер телефона")
+        raise HTTPException(
+            status_code=422,
+            detail="Проверьте номер телефона"
+        )
 
     try:
         raw = await client().menu(settings.store_uuid)
     except RestoAPIError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
 
-    # Only products explicitly enabled in the admin panel and currently sellable.
     public_catalog = filter_public_catalog(raw or [])
+
     available = {
         str(item.get("uuid")): item
         for item in public_catalog
@@ -135,13 +146,16 @@ pickup_time_moscow = pickup_dt.isoformat(timespec="minutes")
 
     normalized = []
     total = 0.0
+
     for position in body.positions:
         product = available.get(position.product_uuid)
+
         if not product:
             raise HTTPException(
                 status_code=409,
                 detail=f"Товар {position.product_uuid} больше недоступен. Обновите меню.",
             )
+
         try:
             price = float(product.get("price"))
         except (TypeError, ValueError):
@@ -149,11 +163,16 @@ pickup_time_moscow = pickup_dt.isoformat(timespec="minutes")
                 status_code=502,
                 detail=f"У товара {product.get('name') or position.product_uuid} некорректная цена.",
             )
+
         if price < 0:
-            raise HTTPException(status_code=502, detail="Некорректная цена товара")
+            raise HTTPException(
+                status_code=502,
+                detail="Некорректная цена товара"
+            )
 
         line_total = round(price * position.quantity, 2)
         total = round(total + line_total, 2)
+
         normalized.append({
             "product_uuid": str(product["uuid"]),
             "product_name": product.get("name") or product.get("fullname") or "Товар",
@@ -162,12 +181,11 @@ pickup_time_moscow = pickup_dt.isoformat(timespec="minutes")
             "quantity": position.quantity,
         })
 
-    # The documented API schema has phone and comment, but no dedicated
-    # customer-name or pickup-time fields, so keep them in the comment.
     comment = (
         f"Заказ через 9Bar Online. Имя: {body.customer_name}. "
         f"Самовывоз: {pickup_time_moscow}."
     )
+
     payload = {
         "id": str(uuid4()),
         "contacts": {"phone": body.phone},
@@ -178,7 +196,7 @@ pickup_time_moscow = pickup_dt.isoformat(timespec="minutes")
 
     return {
         "valid": True,
-"pickup_time_moscow": pickup_time_moscow,
+        "pickup_time_moscow": pickup_time_moscow,
         "sent": False,
         "message": "Проверка пройдена. Заказ пока НЕ отправлен в «Мой Ресторан».",
         "total": total,
