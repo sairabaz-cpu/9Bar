@@ -73,6 +73,21 @@ section.category{padding-top:12px;scroll-margin-top:145px}h2{font-size:19px;marg
 <script>
 let cart={}, products={};
 const money=n=>new Intl.NumberFormat('ru-RU',{maximumFractionDigits:2}).format(Number(n)||0)+' ₽';
+function moscowDateValue(value){
+ const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value);
+ if(!match)return NaN;
+
+ const [,y,mo,d,h,mi] = match;
+ return Date.UTC(Number(y),Number(mo)-1,Number(d),Number(h),Number(mi));
+}
+
+function moscowNowValue(){
+ return Date.now() + 3 * 60 * 60 * 1000;
+}
+
+function moscowIso(value){
+ return value + ':00+03:00';
+}
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function cartCount(){return Object.values(cart).reduce((a,b)=>a+b,0)}
 function cartSum(){return Object.entries(cart).reduce((a,[id,q])=>a+(Number(products[id]?.price)||0)*q,0)}
@@ -153,11 +168,11 @@ document.querySelector('#checkoutForm').addEventListener('submit', async e => {
   return;
  }
 
- if (new Date(pickup).getTime() < Date.now()) {
-  error.textContent = 'Выберите время в будущем.';
+ if (moscowDateValue(pickup) <= moscowNowValue()) {
+  error.textContent = 'Выберите время в будущем по Москве.';
   error.style.display = 'block';
   return;
- }
+}
 
  if (!cartCount()) {
   error.textContent = 'Корзина пуста.';
@@ -182,7 +197,7 @@ document.querySelector('#checkoutForm').addEventListener('submit', async e => {
    body: JSON.stringify({
     customer_name: name,
     phone: phone,
-    pickup_time: pickup,
+    pickup_time: moscowIso(pickup),
     positions: positions
    })
   });
@@ -199,8 +214,9 @@ document.querySelector('#checkoutForm').addEventListener('submit', async e => {
 
   const dateText = new Intl.DateTimeFormat('ru-RU', {
    dateStyle: 'short',
-   timeStyle: 'short'
-  }).format(new Date(pickup));
+   timeStyle: 'short',
+   timeZone: 'Europe/Moscow'
+  }).format(new Date(result.pickup_time_moscow));
 
   const lines = (result.prepared_order.positions || [])
    .map(p => esc(p.product_name) + ' — ' +
