@@ -178,7 +178,7 @@ pickup_time_moscow = pickup_dt.isoformat(timespec="minutes")
 
     return {
         "valid": True,
-        "pickup_time_moscow": pickup_time_moscow,
+"pickup_time_moscow": pickup_time_moscow,
         "sent": False,
         "message": "Проверка пройдена. Заказ пока НЕ отправлен в «Мой Ресторан».",
         "total": total,
