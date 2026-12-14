@@ -1,4 +1,5 @@
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from uuid import uuid4
 from typing import List
 from contextlib import asynccontextmanager
@@ -88,10 +89,31 @@ async def preview_order(body: OrderPreviewRequest):
     if not settings.store_uuid:
         raise HTTPException(status_code=503, detail="RESTO_STORE_UUID не настроен")
 
-    try:
-        datetime.fromisoformat(body.pickup_time.replace("Z", "+00:00"))
-    except ValueError:
-        raise HTTPException(status_code=422, detail="Некорректное время самовывоза")
+    moscow_tz = ZoneInfo("Europe/Moscow")
+
+try:
+    pickup_dt = datetime.fromisoformat(
+        body.pickup_time.replace("Z", "+00:00")
+    )
+
+    if pickup_dt.tzinfo is None:
+        pickup_dt = pickup_dt.replace(tzinfo=moscow_tz)
+    else:
+        pickup_dt = pickup_dt.astimezone(moscow_tz)
+
+except ValueError:
+    raise HTTPException(
+        status_code=422,
+        detail="Некорректное время самовывоза"
+    )
+
+if pickup_dt <= datetime.now(moscow_tz):
+    raise HTTPException(
+        status_code=422,
+        detail="Время самовывоза должно быть в будущем"
+    )
+
+pickup_time_moscow = pickup_dt.isoformat(timespec="minutes")
 
     if not body.customer_name:
         raise HTTPException(status_code=422, detail="Укажите имя")
@@ -144,7 +166,7 @@ async def preview_order(body: OrderPreviewRequest):
     # customer-name or pickup-time fields, so keep them in the comment.
     comment = (
         f"Заказ через 9Bar Online. Имя: {body.customer_name}. "
-        f"Самовывоз: {body.pickup_time}."
+        f"Самовывоз: {pickup_time_moscow}."
     )
     payload = {
         "id": str(uuid4()),
@@ -156,6 +178,7 @@ async def preview_order(body: OrderPreviewRequest):
 
     return {
         "valid": True,
+        "pickup_time_moscow": pickup_time_moscow,
         "sent": False,
         "message": "Проверка пройдена. Заказ пока НЕ отправлен в «Мой Ресторан».",
         "total": total,
