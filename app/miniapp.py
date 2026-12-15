@@ -291,6 +291,7 @@ document.querySelector('#checkoutForm').addEventListener('submit', async e => {
 esc(sendResult.external_number || sendResult.external_uuid || sendResult.order_uuid);
 
   success.style.display = 'block';
+  pendingRequestKey = null;
 
  } catch (err) {
   error.textContent = 'Не удалось проверить заказ: ' + err.message;
