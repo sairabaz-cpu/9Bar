@@ -121,6 +121,18 @@ class OrderPreviewRequest(BaseModel):
         return value.strip()
 class OrderSubmitRequest(OrderPreviewRequest):
     request_key: UUID
+def order_payload_hash(payload: dict) -> str:
+    import hashlib
+    import json
+
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":")
+    ).encode("utf-8")
+
+    return hashlib.sha256(encoded).hexdigest()
 
 
 @app.post("/orders/preview")
