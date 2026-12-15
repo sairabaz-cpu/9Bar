@@ -1,9 +1,10 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from uuid import uuid4, UUID
+from uuid import uuid4, UUID, uuid5, NAMESPACE_URL
 from typing import List
 from contextlib import asynccontextmanager
 from app.order_store import ensure_schema
+from app.order_store import create_attempt, update_attempt
 
 from fastapi import FastAPI, HTTPException, Request, Depends, Header
 from pydantic import BaseModel, Field, field_validator
