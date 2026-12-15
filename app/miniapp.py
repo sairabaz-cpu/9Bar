@@ -287,7 +287,8 @@ document.querySelector('#checkoutForm').addEventListener('submit', async e => {
    'Самовывоз: ' + esc(dateText) + '<br>' +
    lines + '<br>' +
    '<b>Итого по серверу: ' + money(result.total) + '</b><br><br>' +
-   'Заказ пока НЕ отправлен в «Мой Ресторан».';
+   'Заказ успешно отправлен в «Мой Ресторан»!      Номер: ' +
+esc(sendResult.external_number || sendResult.external_uuid || sendResult.order_uuid);
 
   success.style.display = 'block';
 
