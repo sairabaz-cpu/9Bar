@@ -34,23 +34,6 @@ app.include_router(miniapp_router)
 @app.get("/")
 async def root():
     return {"status": "ok", "message": "9Bar API работает"}
-@app.post("/telegram/auth")
-async def telegram_auth(body: TelegramAuthRequest):
-    try:
-        auth = validate_init_data(
-            body.init_data,
-            settings.bot_token
-        )
-    except ValueError:
-        raise HTTPException(
-            status_code=401,
-            detail="Ошибка авторизации Telegram"
-        )
-
-    return {
-        "authenticated": True,
-        "user_id": auth["user_id"]
-    }
 
 
 def client():
@@ -89,6 +72,23 @@ class CartPosition(BaseModel):
     quantity: float = Field(gt=0, le=50)
 class TelegramAuthRequest(BaseModel):
     init_data: str = Field(min_length=1, max_length=10000)
+@app.post("/telegram/auth")
+async def telegram_auth(body: TelegramAuthRequest):
+    try:
+        auth = validate_init_data(
+            body.init_data,
+            settings.bot_token
+        )
+    except ValueError:
+        raise HTTPException(
+            status_code=401,
+            detail="Ошибка авторизации Telegram"
+        )
+
+    return {
+        "authenticated": True,
+        "user_id": auth["user_id"]
+    }
 
 
 class OrderPreviewRequest(BaseModel):
