@@ -6,6 +6,7 @@ router = APIRouter()
 PAGE = r"""<!doctype html>
 <html lang="ru"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
 <meta name="theme-color" content="#111"><title>9Bar — меню</title>
 <style>
 *{box-sizing:border-box}body{margin:0;color:#111;background:#fff;font-family:Arial,sans-serif}
