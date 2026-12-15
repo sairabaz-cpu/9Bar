@@ -5,7 +5,7 @@ from typing import List
 from contextlib import asynccontextmanager
 from app.order_store import ensure_schema
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Depends, Header
 from pydantic import BaseModel, Field, field_validator
 
 from app.config import settings
@@ -41,6 +41,21 @@ def client():
         return RestoClient()
     except RestoAPIError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
+async def require_telegram_user(
+    x_telegram_init_data: str = Header(...)
+):
+    try:
+        auth = validate_init_data(
+            x_telegram_init_data,
+            settings.bot_token
+        )
+    except ValueError:
+        raise HTTPException(
+            status_code=401,
+            detail="Ошибка авторизации Telegram"
+        )
+
+    return auth["user_id"]
 
 
 @app.get("/health")
