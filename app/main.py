@@ -72,7 +72,9 @@ async def get_stores():
 
 
 @app.get("/integration/resto/menu")
-async def get_menu():
+async def get_menu(
+    user_id: int = Depends(require_telegram_user)
+):
     if not settings.store_uuid:
         raise HTTPException(status_code=503, detail="RESTO_STORE_UUID не настроен")
     try:
@@ -119,7 +121,10 @@ class OrderPreviewRequest(BaseModel):
 
 
 @app.post("/orders/preview")
-async def preview_order(body: OrderPreviewRequest):
+async def preview_order(
+    body: OrderPreviewRequest,
+    user_id: int = Depends(require_telegram_user)
+):
     """Safely validate and prepare an order; this endpoint NEVER sends it to Resto."""
 
     if not settings.store_uuid:
