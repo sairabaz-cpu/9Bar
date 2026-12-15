@@ -70,6 +70,8 @@ async def get_menu():
 class CartPosition(BaseModel):
     product_uuid: str = Field(min_length=1, max_length=100)
     quantity: float = Field(gt=0, le=50)
+class TelegramAuthRequest(BaseModel):
+    init_data: str = Field(min_length=1, max_length=10000)
 
 
 class OrderPreviewRequest(BaseModel):
