@@ -10,7 +10,7 @@ class Settings:
     resto_api_token: str = os.getenv("RESTO_API_TOKEN", "")
     store_uuid: str = os.getenv("RESTO_STORE_UUID", "")
     app_secret: str = os.getenv("APP_SECRET", "")
-        bot_token: str = os.getenv("BOT_TOKEN", "")
+    bot_token: str = os.getenv("BOT_TOKEN", "")
     orders_enabled: bool = os.getenv(
         "ORDERS_ENABLED",
         "false"
