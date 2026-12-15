@@ -259,7 +259,91 @@ async def preview_order(
         "prepared_order": payload,
     }
 
+@app.post("/orders/submit")
+async def submit_order(
+    body: OrderSubmitRequest,
+    user_id: int = Depends(require_telegram_user)
+):
+    if not settings.orders_enabled:
+        raise HTTPException(
+            status_code=503,
+            detail="Приём заказов временно отключён"
+        )
 
+    if not settings.store_uuid:
+        raise HTTPException(
+            status_code=503,
+            detail="RESTO_STORE_UUID не настроен"
+        )
+
+    preview = await preview_order(body, user_id)
+
+    if not preview.get("valid"):
+        raise HTTPException(status_code=422, detail="Заказ не прошёл проверку")
+
+    payload = preview["prepared_order"]
+
+    order_uuid = str(
+        uuid5(NAMESPACE_URL, f"9bar-order:{body.request_key}")
+    )
+    payload["id"] = order_uuid
+
+    try:
+        attempt, is_new = create_attempt(
+            str(body.request_key),
+            order_uuid,
+            payload
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    if not is_new:
+        return {
+            "sent": attempt["status"] == "sent",
+            "status": attempt["status"],
+            "message": "Эта попытка уже зарегистрирована. Повторная отправка не выполнялась.",
+            "order_uuid": attempt["order_uuid"]
+        }
+
+    try:
+        result = await client().create_order(
+            settings.store_uuid,
+            payload
+        )
+
+    except Exception as exc:
+        update_attempt(
+            order_uuid,
+            "unknown",
+            error_message=str(exc)[:1000]
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Результат отправки неизвестен. Не повторяйте заказ автоматически."
+        )
+
+    external_uuid = None
+    external_number = None
+
+    if isinstance(result, dict):
+        external_uuid = result.get("uuid") or result.get("id")
+        external_number = result.get("number")
+
+    update_attempt(
+        order_uuid,
+        "sent",
+        external_uuid=external_uuid,
+        external_number=external_number
+    )
+
+    return {
+        "sent": True,
+        "status": "sent",
+        "order_uuid": order_uuid,
+        "external_uuid": external_uuid,
+        "external_number": external_number,
+        "message": "Заказ отправлен в Мой Ресторан"
+    }
 @app.get("/orders/{order_uuid}")
 async def get_order(order_uuid: str):
     if not settings.store_uuid:
