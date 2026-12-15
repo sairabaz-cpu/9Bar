@@ -161,7 +161,11 @@ function render(data){
  document.querySelectorAll('[data-id]').forEach(b=>b.onclick=()=>add(b.dataset.id));
  updateCart();
 }
-async function load(){try{const r=await fetch('/integration/resto/menu');if(!r.ok)throw Error('HTTP '+r.status);const d=await r.json();render(Array.isArray(d)?d:[]);}catch(e){document.querySelector('#notice').textContent='Не удалось загрузить меню ('+e.message+'). Обновите страницу.';}}
+async function load(){try{const r=await fetch('/integration/resto/menu',{
+ headers:{
+  'X-Telegram-Init-Data':window.Telegram.WebApp.initData
+ }
+});if(!r.ok)throw Error('HTTP '+r.status);const d=await r.json();render(Array.isArray(d)?d:[]);}catch(e){document.querySelector('#notice').textContent='Не удалось загрузить меню ('+e.message+'). Обновите страницу.';}}
 document.querySelector('#cartBtn').onclick=openCart;
 document.querySelector('#closeCart').onclick=closeCart;
 document.querySelector('#goCheckout').onclick=showCheckoutView;
@@ -219,7 +223,10 @@ document.querySelector('#checkoutForm').addEventListener('submit', async e => {
  try {
   const response = await fetch('/orders/preview', {
    method: 'POST',
-   headers: {'Content-Type': 'application/json'},
+      headers: {
+    'Content-Type': 'application/json',
+    'X-Telegram-Init-Data': window.Telegram.WebApp.initData
+   },
    body: JSON.stringify({
     customer_name: name,
     phone: phone,
