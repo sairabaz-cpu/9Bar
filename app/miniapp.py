@@ -268,7 +268,15 @@ document.querySelector('#checkoutForm').addEventListener('submit', async e => {
   submit.textContent = 'Проверить заказ';
  }
 });
-load();
+authenticateTelegram()
+ .then(user_id => {
+  window.telegramUserId = user_id;
+  load();
+ })
+ .catch(error => {
+  document.querySelector('#notice').textContent =
+   error.message || 'Ошибка авторизации Telegram';
+ });
 </script></body></html>"""
 
 
