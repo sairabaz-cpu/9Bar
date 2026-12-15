@@ -118,6 +118,8 @@ class OrderPreviewRequest(BaseModel):
     @classmethod
     def strip_values(cls, value: str) -> str:
         return value.strip()
+class OrderSubmitRequest(OrderPreviewRequest):
+    request_key: UUID
 
 
 @app.post("/orders/preview")
