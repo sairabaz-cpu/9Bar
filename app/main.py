@@ -5,10 +5,11 @@ from typing import List
 from contextlib import asynccontextmanager
 from app.order_store import ensure_schema
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 
 from app.config import settings
+from app.telegram_auth import validate_init_data
 from app.resto_client import RestoClient, RestoAPIError
 from app.admin_catalog import router as admin_router, filter_public_catalog
 from app.miniapp import router as miniapp_router
