@@ -1,6 +1,6 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from uuid import uuid4
+from uuid import uuid4, UUID
 from typing import List
 from contextlib import asynccontextmanager
 from app.order_store import ensure_schema
