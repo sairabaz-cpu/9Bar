@@ -73,6 +73,7 @@ section.category{padding-top:12px;scroll-margin-top:145px}h2{font-size:19px;marg
 </div>
 <script>
 let cart={}, products={};
+let pendingRequestKey = null;
 async function authenticateTelegram(){
  const tg = window.Telegram?.WebApp;
 
