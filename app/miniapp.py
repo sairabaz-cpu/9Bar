@@ -73,6 +73,31 @@ section.category{padding-top:12px;scroll-margin-top:145px}h2{font-size:19px;marg
 </div>
 <script>
 let cart={}, products={};
+async function authenticateTelegram(){
+ const tg = window.Telegram?.WebApp;
+
+ if(!tg || !tg.initData){
+  throw new Error('Откройте приложение через Telegram');
+ }
+
+ tg.ready();
+
+ const response = await fetch('/telegram/auth',{
+  method:'POST',
+  headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({
+   init_data:tg.initData
+  })
+ });
+
+ const result = await response.json();
+
+ if(!response.ok || result.authenticated !== true){
+  throw new Error('Не удалось подтвердить авторизацию Telegram');
+ }
+
+ return result.user_id;
+}
 const money=n=>new Intl.NumberFormat('ru-RU',{maximumFractionDigits:2}).format(Number(n)||0)+' ₽';
 function moscowDateValue(value){
  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value);
