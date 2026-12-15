@@ -245,6 +245,30 @@ document.querySelector('#checkoutForm').addEventListener('submit', async e => {
   if (result.valid !== true || result.sent !== false) {
    throw new Error('Проверка заказа не подтверждена.');
   }
+  if (!pendingRequestKey) {
+   pendingRequestKey = crypto.randomUUID();
+  }
+
+  const sendResponse = await fetch('/orders/submit', {
+   method: 'POST',
+   headers: {
+    'Content-Type': 'application/json',
+    'X-Telegram-Init-Data': window.Telegram.WebApp.initData
+   },
+   body: JSON.stringify({
+    customer_name: name,
+    phone: phone,
+    pickup_time: moscowIso(pickup),
+    positions: positions,
+    request_key: pendingRequestKey
+   })
+  });
+
+  const sendResult = await sendResponse.json();
+
+  if (!sendResponse.ok || sendResult.sent !== true) {
+   throw new Error(sendResult.detail || sendResult.message || 'Не удалось отправить заказ');
+  }
 
   const dateText = new Intl.DateTimeFormat('ru-RU', {
    dateStyle: 'short',
