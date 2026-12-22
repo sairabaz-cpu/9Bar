@@ -80,6 +80,42 @@ async def get_delivery_stores():
             status_code=502,
             detail=str(exc)
         )
+@app.get("/integration/delivery/menu")
+async def get_delivery_menu():
+    if not settings.delivery_store_uuid:
+        raise HTTPException(
+            status_code=503,
+            detail="DELIVERY_STORE_UUID не настроен"
+        )
+
+    try:
+        return await delivery_client().menu(
+            settings.delivery_store_uuid
+        )
+    except DeliveryAPIError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc)
+        )
+
+
+@app.get("/integration/delivery/groups")
+async def get_delivery_groups():
+    if not settings.delivery_store_uuid:
+        raise HTTPException(
+            status_code=503,
+            detail="DELIVERY_STORE_UUID не настроен"
+        )
+
+    try:
+        return await delivery_client().groups(
+            settings.delivery_store_uuid
+        )
+    except DeliveryAPIError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc)
+        )
 
 
 @app.get("/integration/resto/stores")
