@@ -14,24 +14,18 @@ class DeliveryClient:
                 "DELIVERY_API_TOKEN не настроен"
             )
 
-        self.base_url = (
-            settings.delivery_base_url.rstrip("/")
-        )
-
+        self.base_url = settings.delivery_base_url.rstrip("/")
         self.headers = {
             "Authorization": settings.delivery_api_token
         }
 
-    async def stores(self):
-        url = f"{self.base_url}/store"
-
+    async def _get(self, path):
         try:
             async with httpx.AsyncClient(
-                timeout=20.0
+                timeout=30.0
             ) as http:
-
                 response = await http.get(
-                    url,
+                    f"{self.base_url}{path}",
                     headers=self.headers
                 )
 
@@ -53,3 +47,16 @@ class DeliveryClient:
             raise DeliveryAPIError(
                 "API вернул некорректный JSON"
             ) from exc
+
+    async def stores(self):
+        return await self._get("/store")
+
+    async def menu(self, store_uuid):
+        return await self._get(
+            f"/product/{store_uuid}"
+        )
+
+    async def groups(self, store_uuid):
+        return await self._get(
+            f"/product/groups/{store_uuid}"
+        )
