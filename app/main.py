@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, field_validator
 from app.config import settings
 from app.telegram_auth import validate_init_data
 from app.resto_client import RestoClient, RestoAPIError
+from app.delivery_client import DeliveryClient, DeliveryAPIError
 from app.admin_catalog import router as admin_router, filter_public_catalog
 from app.miniapp import router as miniapp_router
 
@@ -42,6 +43,14 @@ def client():
         return RestoClient()
     except RestoAPIError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
+def delivery_client():
+    try:
+        return DeliveryClient()
+    except DeliveryAPIError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc)
+        )
 async def require_telegram_user(
     x_telegram_init_data: str = Header(...)
 ):
@@ -62,6 +71,15 @@ async def require_telegram_user(
 @app.get("/health")
 async def health():
     return {"status": "ok", "service": "9bar-online"}
+@app.get("/integration/delivery/stores")
+async def get_delivery_stores():
+    try:
+        return await delivery_client().stores()
+    except DeliveryAPIError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc)
+        )
 
 
 @app.get("/integration/resto/stores")
