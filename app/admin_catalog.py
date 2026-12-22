@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.resto_client import RestoClient, RestoAPIError
+from app.delivery_client import DeliveryClient, DeliveryAPIError
 
 router = APIRouter()
 SESSION_COOKIE = "9bar_admin_session"
@@ -84,7 +85,69 @@ def _valid_session(request: Request) -> bool:
 def _require_admin(request: Request) -> None:
     if not _valid_session(request):
         raise HTTPException(status_code=401, detail="Требуется вход администратора")
+def _delivery_client():
+    try:
+        return DeliveryClient()
+    except DeliveryAPIError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc)
+        )
 
+
+@router.get("/admin/api/delivery/stores")
+async def delivery_stores(request: Request):
+    _require_admin(request)
+
+    try:
+        return await _delivery_client().stores()
+    except DeliveryAPIError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc)
+        )
+
+
+@router.get("/admin/api/delivery/menu")
+async def delivery_menu(request: Request):
+    _require_admin(request)
+
+    if not settings.delivery_store_uuid:
+        raise HTTPException(
+            status_code=503,
+            detail="DELIVERY_STORE_UUID не настроен"
+        )
+
+    try:
+        return await _delivery_client().menu(
+            settings.delivery_store_uuid
+        )
+    except DeliveryAPIError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc)
+        )
+
+
+@router.get("/admin/api/delivery/groups")
+async def delivery_groups(request: Request):
+    _require_admin(request)
+
+    if not settings.delivery_store_uuid:
+        raise HTTPException(
+            status_code=503,
+            detail="DELIVERY_STORE_UUID не настроен"
+        )
+
+    try:
+        return await _delivery_client().groups(
+            settings.delivery_store_uuid
+        )
+    except DeliveryAPIError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc)
+        )
 
 class LoginBody(BaseModel):
     password: str = Field(min_length=1, max_length=256)
