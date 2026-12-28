@@ -19,8 +19,11 @@ from app.delivery_client import DeliveryAPIError, DeliveryClient
 from app.delivery_service import (
     PAYMENT_METHODS,
     DeliveryOrderError,
+    apply_existing_delivery_client,
     build_delivery_order,
+    extract_delivery_client,
     extract_delivery_order_result,
+    find_delivery_client,
     normalize_delivery_catalog,
 )
 from app.miniapp import router as miniapp_router
@@ -187,7 +190,10 @@ async def get_delivery_config(
     user_id: int = Depends(require_telegram_user)
 ):
     _consume_or_429(MENU_LIMIT, f"delivery-config:{user_id}")
-    return {"enabled": _delivery_ready()}
+    return {
+        "enabled": _delivery_ready(),
+        "fixed_address": (settings.delivery_fixed_address or "").strip(),
+    }
 
 
 @app.get("/integration/delivery/menu")
@@ -575,6 +581,11 @@ def _parse_delivery_at(value: str | None) -> tuple[int | None, str | None]:
     return int(delivery_dt.timestamp()), delivery_dt.isoformat(timespec="seconds")
 
 
+def _delivery_address(body: DeliveryPreviewRequest) -> str:
+    fixed_address = (settings.delivery_fixed_address or "").strip()
+    return fixed_address or body.address.strip()
+
+
 def _delivery_payment_method(body: DeliveryPreviewRequest) -> str:
     if body.payment_method:
         method = body.payment_method.strip().lower()
@@ -611,7 +622,8 @@ async def _prepare_delivery_order(
         raise HTTPException(status_code=422, detail="Укажите имя")
     if len("".join(ch for ch in body.phone if ch.isdigit())) < 7:
         raise HTTPException(status_code=422, detail="Проверьте номер телефона")
-    if len(body.address) < 5:
+    address = _delivery_address(body)
+    if len(address) < 5:
         raise HTTPException(
             status_code=422,
             detail="Укажите адрес доставки полностью",
@@ -639,7 +651,7 @@ async def _prepare_delivery_order(
             store_uuid=settings.delivery_store_uuid,
             customer_name=body.customer_name,
             phone=body.phone,
-            address=body.address,
+            address=address,
             comment=body.comment,
             payment_method=payment_method,
             delivery_at=delivery_at_ts,
@@ -677,6 +689,61 @@ async def preview_delivery_order(
     }
 
 
+def _is_duplicate_client_error(exc: DeliveryAPIError) -> bool:
+    text = f"{exc.api_message or ''} {exc}".lower()
+    return "duplicate entry" in text and "account_phone" in text
+
+
+async def _find_existing_delivery_client(
+    delivery: DeliveryClient,
+    phone: str,
+) -> dict | None:
+    stripped_phone = phone.strip()
+    digits = "".join(ch for ch in stripped_phone if ch.isdigit())
+    queries: list[str] = []
+    for candidate in (
+        digits,
+        digits[-10:] if len(digits) > 10 else "",
+        stripped_phone,
+    ):
+        if candidate and candidate not in queries:
+            queries.append(candidate)
+
+    for query in queries:
+        result = await delivery.clients(phone=query)
+        client = find_delivery_client(result, phone)
+        if not client:
+            continue
+        client_uuid = str(client.get("uuid") or "")
+        if not client_uuid:
+            continue
+        try:
+            details = await delivery.client(client_uuid)
+        except DeliveryAPIError as exc:
+            if exc.status_code == 404:
+                continue
+            raise
+        full_client = extract_delivery_client(details) or client
+        if not full_client.get("addresses") and client.get("addresses"):
+            full_client = {**full_client, "addresses": client["addresses"]}
+        return full_client
+    return None
+
+
+def _apply_existing_client_to_payload(
+    payload: dict,
+    existing_client: dict | None,
+    body: DeliverySubmitRequest,
+) -> None:
+    apply_existing_delivery_client(
+        payload,
+        existing_client,
+        customer_name=body.customer_name,
+        phone=body.phone,
+        address=_delivery_address(body),
+    )
+
+
 @app.post("/delivery/submit")
 async def submit_delivery_order(
     body: DeliverySubmitRequest,
@@ -711,17 +778,52 @@ async def submit_delivery_order(
             "external_number": attempt.get("external_number"),
         }
 
+    delivery = delivery_client()
     try:
-        result = await delivery_client().save_order(
-            payload["order"],
-            payload["client"],
-        )
+        existing_client = await _find_existing_delivery_client(delivery, body.phone)
     except DeliveryAPIError as exc:
-        if (
+        # Заказ ещё не отправлялся, поэтому попытка точно не создана.
+        update_attempt(
+            order_uuid,
+            "failed",
+            error_message=str(exc)[:1000],
+        )
+        reason = exc.api_message or str(exc)
+        raise HTTPException(
+            status_code=502,
+            detail=f"Не удалось проверить клиента в Delivery API: {reason}",
+            headers={"X-Order-Attempt-Status": "failed"},
+        )
+    _apply_existing_client_to_payload(payload, existing_client, body)
+
+    try:
+        try:
+            result = await delivery.save_order(
+                payload["order"],
+                payload.get("client"),
+            )
+        except DeliveryAPIError as exc:
+            if not _is_duplicate_client_error(exc):
+                raise
+            # Клиент мог быть создан параллельным запросом между поиском
+            # и отправкой заказа: находим его и повторяем отправку один раз.
+            existing_client = await _find_existing_delivery_client(
+                delivery, body.phone
+            )
+            if not existing_client:
+                raise
+            _apply_existing_client_to_payload(payload, existing_client, body)
+            result = await delivery.save_order(
+                payload["order"],
+                payload.get("client"),
+            )
+    except DeliveryAPIError as exc:
+        deterministic = _is_duplicate_client_error(exc) or (
             exc.status_code is not None
             and 400 <= exc.status_code < 500
             and exc.status_code not in (408, 429)
-        ):
+        )
+        if deterministic:
             # API однозначно отклонил запрос: заказ не создан, попытку
             # можно безопасно повторить с новым ключом после исправления.
             update_attempt(

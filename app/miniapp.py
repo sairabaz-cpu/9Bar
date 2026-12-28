@@ -154,10 +154,21 @@ function openCart(){showCartView();renderCart();document.querySelector('#cartOve
 function closeCart(){document.querySelector('#cartOverlay').classList.remove('open');document.querySelector('#cartOverlay').setAttribute('aria-hidden','true');document.body.style.overflow='';}
 function showCartView(){document.querySelector('#cartView').hidden=false;document.querySelector('#checkoutView').hidden=true;document.querySelector('#cartTitle').textContent='Ваша корзина';}
 function showCheckoutView(){if(!cartCount())return;document.querySelector('#cartView').hidden=true;document.querySelector('#checkoutView').hidden=false;document.querySelector('#cartTitle').textContent='Оформление заказа';document.querySelector('#checkoutError').style.display='none';document.querySelector('#checkoutSuccess').style.display='none';}
+let fixedAddress='';
+function applyFixedAddress(value){
+ fixedAddress=String(value||'').trim();
+ if(!fixedAddress)return;
+ const field=document.querySelector('#deliveryAddress');
+ field.value=fixedAddress;
+ field.readOnly=true;
+ field.setAttribute('aria-readonly','true');
+ document.querySelector('#checkoutHint').textContent='Адрес доставки фиксирован. Укажите контактные данные. Время доставки можно не указывать — тогда доставим как можно скорее.';
+}
 async function deliveryEnabled(){
  const r=await fetch('/integration/delivery/config',{headers:telegramHeaders()});
  const data=await requestJson(r);
  if(!r.ok)throw new Error(data.detail||('HTTP '+r.status));
+ applyFixedAddress(data&&data.fixed_address);
  return data&&data.enabled===true;
 }
 function render(data){
@@ -208,7 +219,7 @@ document.querySelector('#checkoutForm').addEventListener('submit', async e => {
  const submit = form.querySelector('button[type="submit"]');
  const name = document.querySelector('#customerName').value.trim();
  const phone = document.querySelector('#customerPhone').value.trim();
- const address = document.querySelector('#deliveryAddress').value.trim();
+ const address = (fixedAddress || document.querySelector('#deliveryAddress').value).trim();
  const deliveryAt = document.querySelector('#deliveryAt').value;
  const comment = document.querySelector('#deliveryComment').value.trim();
  const paymentMethod = document.querySelector('#paymentMethod').value;

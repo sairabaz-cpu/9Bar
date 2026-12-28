@@ -37,6 +37,12 @@ class Settings:
         "DELIVERY_PAYMENT_METHOD",
         "cash"
     ).strip().lower()
+    # Если задан, адрес доставки в Mini App заполняется им и блокируется,
+    # а сервер использует только этот адрес при проверке и отправке заказа.
+    delivery_fixed_address: str = os.getenv(
+        "DELIVERY_FIXED_ADDRESS",
+        ""
+    ).strip()
     app_secret: str = os.getenv("APP_SECRET", "")
     bot_token: str = os.getenv("BOT_TOKEN", "")
     orders_enabled: bool = os.getenv(
