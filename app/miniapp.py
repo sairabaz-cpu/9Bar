@@ -7,7 +7,7 @@ PAGE = r"""<!doctype html>
 <html lang="ru"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<meta name="theme-color" content="#111"><title>9Bar — меню</title>
+<meta name="theme-color" content="#111"><title>9Bar — доставка</title>
 <style>
 *{box-sizing:border-box}body{margin:0;color:#111;background:#fff;font-family:Arial,sans-serif}
 header{padding:24px 18px 17px;border-bottom:1px solid #eee;background:#fff;position:sticky;top:0;z-index:5}
@@ -39,7 +39,8 @@ section.category{padding-top:12px;scroll-margin-top:145px}h2{font-size:19px;marg
 .actions{display:flex;gap:9px;margin-top:14px}.actions button{flex:1;justify-content:center}
 .secondary{border:1px solid #ddd;border-radius:9px;background:#fff;color:#111;padding:14px;font-weight:700}
 .form-field{display:block;margin:15px 0}.form-field span{display:block;font-size:13px;font-weight:600;margin-bottom:7px}
-.form-field input{width:100%;padding:14px;border:1px solid #ddd;border-radius:9px;font-size:16px;background:#fff}
+.form-field input,.form-field textarea,.form-field select{width:100%;padding:14px;border:1px solid #ddd;border-radius:9px;font-size:16px;background:#fff;font-family:inherit}
+.form-field textarea{min-height:72px;resize:vertical}
 .form-help{font-size:12px;color:#777;line-height:1.45;margin:8px 0}
 #checkoutError{display:none;color:#a21b1b;font-size:13px;margin:10px 0}
 #checkoutSuccess{display:none;padding:13px;border-radius:9px;background:#f1f1f1;font-size:13px;line-height:1.5;margin-top:12px}
@@ -54,18 +55,21 @@ section.category{padding-top:12px;scroll-margin-top:145px}h2{font-size:19px;marg
   <div id="cartView">
    <div id="cartItems"></div>
    <div class="total-row"><span>Итого</span><span id="modalTotal">0 ₽</span></div>
-   <div class="checkout-note">Самовывоз из 9Bar. Оплата — при получении.</div>
+   <div class="checkout-note" id="checkoutNote">Доставка по указанному адресу. Оплата — при получении.</div>
    <div class="actions"><button class="primary" id="goCheckout" type="button">Оформить заказ</button></div>
   </div>
   <div id="checkoutView" hidden>
-   <p class="form-help">Укажите контактные данные и желаемое время, когда заберёте заказ.</p>
+   <p class="form-help" id="checkoutHint">Укажите адрес и контактные данные. Время доставки можно не указывать — тогда доставим как можно скорее.</p>
    <form id="checkoutForm">
     <label class="form-field"><span>Ваше имя *</span><input id="customerName" name="name" autocomplete="name" maxlength="80" required placeholder="Как к вам обращаться"></label>
     <label class="form-field"><span>Номер телефона *</span><input id="customerPhone" name="phone" type="tel" autocomplete="tel" inputmode="tel" maxlength="30" required placeholder="+7 ___ ___-__-__"></label>
-    <label class="form-field"><span>Время самовывоза *</span><input id="pickupTime" name="pickup_time" type="datetime-local" required></label>
-    <div class="form-help">Выбранное время является пожеланием. После подключения отправки заказов оно будет передаваться сотрудникам кофейни.</div>
+    <label class="form-field"><span>Адрес доставки *</span><textarea id="deliveryAddress" name="address" maxlength="300" placeholder="Город, улица, дом, квартира, подъезд, этаж"></textarea></label>
+    <label class="form-field"><span>Желаемое время доставки</span><input id="deliveryAt" name="delivery_at" type="datetime-local"></label>
+    <div class="form-help">Если время не указано, заказ будет доставлен как можно скорее.</div>
+    <label class="form-field"><span>Способ оплаты</span><select id="paymentMethod" name="payment_method"><option value="cash">Наличными при получении</option><option value="card">Картой при получении</option></select></label>
+    <label class="form-field"><span>Комментарий к заказу</span><textarea id="deliveryComment" name="comment" maxlength="500" placeholder="Домофон, пожелания и т. п."></textarea></label>
     <div id="checkoutError" role="alert"></div>
-    <div class="actions"><button class="secondary" id="backToCart" type="button">Назад</button><button class="primary" type="submit">Проверить данные</button></div>
+    <div class="actions"><button class="secondary" id="backToCart" type="button">Назад</button><button class="primary" type="submit">Оформить заказ</button></div>
    </form>
    <div id="checkoutSuccess" role="status"></div>
   </div>
@@ -74,6 +78,7 @@ section.category{padding-top:12px;scroll-margin-top:145px}h2{font-size:19px;marg
 <script>
 let cart={}, products={};
 let pendingRequestKey = null;
+let pendingRequestSignature = null;
 async function authenticateTelegram(){
  const tg = window.Telegram?.WebApp;
 
@@ -90,14 +95,20 @@ async function authenticateTelegram(){
    init_data:tg.initData
   })
  });
-
- const result = await response.json();
+ const result = await requestJson(response);
 
  if(!response.ok || result.authenticated !== true){
   throw new Error('Не удалось подтвердить авторизацию Telegram');
  }
 
  return result.user_id;
+}
+async function requestJson(response){
+ try{
+  return await response.json();
+ }catch(e){
+  return {};
+ }
 }
 const money=n=>new Intl.NumberFormat('ru-RU',{maximumFractionDigits:2}).format(Number(n)||0)+' ₽';
 function moscowDateValue(value){
@@ -118,6 +129,8 @@ function moscowIso(value){
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function cartCount(){return Object.values(cart).reduce((a,b)=>a+b,0)}
 function cartSum(){return Object.entries(cart).reduce((a,[id,q])=>a+(Number(products[id]?.price)||0)*q,0)}
+function cartPositions(){return Object.entries(cart).filter(([id,q])=>q>0&&products[id]).map(([id,q])=>({product_uuid:id,quantity:q}))}
+function telegramHeaders(){return {'X-Telegram-Init-Data':window.Telegram.WebApp.initData};}
 function updateCart(){
  document.querySelector('#cartCount').textContent='Корзина · '+cartCount();
  document.querySelector('#cartSum').textContent=money(cartSum());
@@ -141,6 +154,12 @@ function openCart(){showCartView();renderCart();document.querySelector('#cartOve
 function closeCart(){document.querySelector('#cartOverlay').classList.remove('open');document.querySelector('#cartOverlay').setAttribute('aria-hidden','true');document.body.style.overflow='';}
 function showCartView(){document.querySelector('#cartView').hidden=false;document.querySelector('#checkoutView').hidden=true;document.querySelector('#cartTitle').textContent='Ваша корзина';}
 function showCheckoutView(){if(!cartCount())return;document.querySelector('#cartView').hidden=true;document.querySelector('#checkoutView').hidden=false;document.querySelector('#cartTitle').textContent='Оформление заказа';document.querySelector('#checkoutError').style.display='none';document.querySelector('#checkoutSuccess').style.display='none';}
+async function deliveryEnabled(){
+ const r=await fetch('/integration/delivery/config',{headers:telegramHeaders()});
+ const data=await requestJson(r);
+ if(!r.ok)throw new Error(data.detail||('HTTP '+r.status));
+ return data&&data.enabled===true;
+}
 function render(data){
  const groups=data.filter(x=>x.group===true), goods=data.filter(x=>x.group!==true);
  products=Object.fromEntries(goods.map(p=>[String(p.uuid),p]));
@@ -156,17 +175,26 @@ function render(data){
  const visible=groups.filter(g=>grouped.get(String(g.uuid))?.length);
  document.querySelector('#cats').innerHTML=visible.map((g,i)=>'<button class="chip '+(!i?'active':'')+'" data-go="'+esc(g.uuid)+'">'+esc(g.name)+'</button>').join('');
  document.querySelector('#menu').innerHTML=visible.map(g=>'<section class="category" id="cat-'+esc(g.uuid)+'"><h2>'+esc(g.name)+'</h2>'+grouped.get(String(g.uuid)).map(p=>'<article class="item">'+(p.image_url?'<img src="'+esc(p.image_url)+'" alt="" loading="lazy">':'')+'<div class="info"><div class="name">'+esc(p.name||p.fullname||'Товар')+'</div><div class="bottom"><span class="price">'+money(p.price)+'</span><button class="add" type="button" data-id="'+esc(p.uuid)+'">+</button></div></div></article>').join('')+'</section>').join('');
- if(!visible.length){document.querySelector('#notice').textContent='Нет доступных товаров. Проверьте выбор в админ-панели.';return;}
- document.querySelector('#notice').remove();
+ const notice=document.querySelector('#notice');
+ if(!visible.length){notice.textContent='Нет доступных товаров. Проверьте меню доставки.';notice.style.display='block';return;}
+ notice.style.display='none';
  document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>{document.querySelector('#cat-'+CSS.escape(b.dataset.go)).scrollIntoView({behavior:'smooth'});document.querySelectorAll('.chip').forEach(x=>x.classList.toggle('active',x===b));});
  document.querySelectorAll('[data-id]').forEach(b=>b.onclick=()=>add(b.dataset.id));
  updateCart();
 }
-async function load(){try{const r=await fetch('/integration/resto/menu',{
- headers:{
-  'X-Telegram-Init-Data':window.Telegram.WebApp.initData
+async function load(){
+ const notice=document.querySelector('#notice');
+ try{
+  const r=await fetch('/integration/delivery/menu',{headers:telegramHeaders()});
+  if(!r.ok){const j=await requestJson(r);throw Error(j.detail||('HTTP '+r.status));}
+  const d=await requestJson(r);
+  render(Array.isArray(d)?d:[]);
+ }catch(e){
+  products={};document.querySelector('#cats').innerHTML='';document.querySelector('#menu').innerHTML='';
+  notice.textContent='Не удалось загрузить меню доставки ('+e.message+'). Обновите страницу.';
+  notice.style.display='block';
  }
-});if(!r.ok)throw Error('HTTP '+r.status);const d=await r.json();render(Array.isArray(d)?d:[]);}catch(e){document.querySelector('#notice').textContent='Не удалось загрузить меню ('+e.message+'). Обновите страницу.';}}
+}
 document.querySelector('#cartBtn').onclick=openCart;
 document.querySelector('#closeCart').onclick=closeCart;
 document.querySelector('#goCheckout').onclick=showCheckoutView;
@@ -180,15 +208,18 @@ document.querySelector('#checkoutForm').addEventListener('submit', async e => {
  const submit = form.querySelector('button[type="submit"]');
  const name = document.querySelector('#customerName').value.trim();
  const phone = document.querySelector('#customerPhone').value.trim();
- const pickup = document.querySelector('#pickupTime').value;
+ const address = document.querySelector('#deliveryAddress').value.trim();
+ const deliveryAt = document.querySelector('#deliveryAt').value;
+ const comment = document.querySelector('#deliveryComment').value.trim();
+ const paymentMethod = document.querySelector('#paymentMethod').value;
  const error = document.querySelector('#checkoutError');
  const success = document.querySelector('#checkoutSuccess');
 
  error.style.display = 'none';
  success.style.display = 'none';
 
- if (!name || !phone || !pickup) {
-  error.textContent = 'Заполните все обязательные поля.';
+ if (!name || !phone) {
+  error.textContent = 'Заполните имя и телефон.';
   error.style.display = 'block';
   return;
  }
@@ -199,44 +230,50 @@ document.querySelector('#checkoutForm').addEventListener('submit', async e => {
   return;
  }
 
- if (moscowDateValue(pickup) <= moscowNowValue()) {
-  error.textContent = 'Выберите время в будущем по Москве.';
-  error.style.display = 'block';
-  return;
-}
-
  if (!cartCount()) {
   error.textContent = 'Корзина пуста.';
   error.style.display = 'block';
   return;
  }
 
- const positions = Object.entries(cart)
-  .filter(([id, q]) => q > 0 && products[id])
-  .map(([id, q]) => ({
-   product_uuid: id,
-   quantity: q
-  }));
+ if (!address || address.length < 5) {
+  error.textContent = 'Укажите адрес доставки полностью.';
+  error.style.display = 'block';
+  return;
+ }
+
+ if (deliveryAt && moscowDateValue(deliveryAt) <= moscowNowValue()) {
+  error.textContent = 'Выберите время доставки в будущем по Москве или оставьте поле пустым.';
+  error.style.display = 'block';
+  return;
+ }
+
+ const payload = {
+  customer_name: name,
+  phone: phone,
+  address: address,
+  comment: comment,
+  delivery_at: deliveryAt ? moscowIso(deliveryAt) : null,
+  payment_method: paymentMethod,
+  positions: cartPositions()
+ };
+ // Ключ идемпотентности переиспользуется только для того же состава заказа.
+ const requestSignature = JSON.stringify(payload);
 
  submit.disabled = true;
- submit.textContent = 'Проверяем…';
+ submit.textContent = 'Отправляем…';
 
  try {
-  const response = await fetch('/orders/preview', {
+  const response = await fetch('/delivery/preview', {
    method: 'POST',
-      headers: {
+   headers: {
     'Content-Type': 'application/json',
-    'X-Telegram-Init-Data': window.Telegram.WebApp.initData
+    ...telegramHeaders()
    },
-   body: JSON.stringify({
-    customer_name: name,
-    phone: phone,
-    pickup_time: moscowIso(pickup),
-    positions: positions
-   })
+   body: JSON.stringify(payload)
   });
 
-  const result = await response.json();
+  const result = await requestJson(response);
 
   if (!response.ok) {
    throw new Error(result.detail || 'Ошибка сервера');
@@ -245,71 +282,103 @@ document.querySelector('#checkoutForm').addEventListener('submit', async e => {
   if (result.valid !== true || result.sent !== false) {
    throw new Error('Проверка заказа не подтверждена.');
   }
-  if (!pendingRequestKey) {
+  if (!pendingRequestKey || pendingRequestSignature !== requestSignature) {
    pendingRequestKey = crypto.randomUUID();
+   pendingRequestSignature = requestSignature;
   }
 
-  const sendResponse = await fetch('/orders/submit', {
+  const sendResponse = await fetch('/delivery/submit', {
    method: 'POST',
    headers: {
     'Content-Type': 'application/json',
-    'X-Telegram-Init-Data': window.Telegram.WebApp.initData
+    ...telegramHeaders()
    },
    body: JSON.stringify({
-    customer_name: name,
-    phone: phone,
-    pickup_time: moscowIso(pickup),
-    positions: positions,
+    ...payload,
     request_key: pendingRequestKey
    })
   });
 
-  const sendResult = await sendResponse.json();
+  const sendResult = await requestJson(sendResponse);
 
   if (!sendResponse.ok || sendResult.sent !== true) {
+   // 409 значит, что ключ уже занят другим составом заказа:
+   // следующей попытке нужен новый ключ.
+   if (sendResponse.status === 409) {
+    pendingRequestKey = null;
+    pendingRequestSignature = null;
+   }
    throw new Error(sendResult.detail || sendResult.message || 'Не удалось отправить заказ');
   }
 
-  const dateText = new Intl.DateTimeFormat('ru-RU', {
-   dateStyle: 'short',
-   timeStyle: 'short',
-   timeZone: 'Europe/Moscow'
-  }).format(new Date(result.pickup_time_moscow));
-
-  const lines = (result.prepared_order.positions || [])
+  const deliveryText = result.delivery_at_moscow
+   ? new Intl.DateTimeFormat('ru-RU', {
+      dateStyle: 'short',
+      timeStyle: 'short',
+      timeZone: 'Europe/Moscow'
+     }).format(new Date(result.delivery_at_moscow))
+   : 'как можно скорее';
+  const lines = (result.items || [])
    .map(p => esc(p.product_name) + ' — ' +
     p.quantity + ' × ' + money(p.price))
    .join('; ');
 
   success.innerHTML =
-   '<b>Проверка пройдена!</b><br>' +
+   '<b>Заказ доставки оформлен!</b><br>' +
    'Имя: ' + esc(name) + '<br>' +
-   'Самовывоз: ' + esc(dateText) + '<br>' +
+   'Адрес: ' + esc(address) + '<br>' +
+   'Доставка: ' + esc(deliveryText) + '<br>' +
    lines + '<br>' +
-   '<b>Итого по серверу: ' + money(result.total) + '</b><br><br>' +
-   'Заказ успешно отправлен в «Мой Ресторан»!      Номер: ' +
-esc(sendResult.external_number || sendResult.external_uuid || sendResult.order_uuid);
+   '<b>Товары: ' + money(result.total) + '</b><br>' +
+   (sendResult.api_total != null
+    ? '<b>Сумма в Delivery API: ' + money(sendResult.api_total) + '</b><br>'
+    : '') +
+   '<br>Заказ отправлен в службу доставки.<br>Номер: ' +
+   esc(sendResult.external_number || sendResult.order_uuid);
 
   success.style.display = 'block';
   pendingRequestKey = null;
+  pendingRequestSignature = null;
+  cart = {};
+  updateCart();
+  renderCart();
 
  } catch (err) {
-  error.textContent = 'Не удалось проверить заказ: ' + err.message;
+  error.textContent = 'Не удалось оформить заказ: ' + err.message;
   error.style.display = 'block';
 
  } finally {
   submit.disabled = false;
-  submit.textContent = 'Проверить заказ';
+  submit.textContent = 'Оформить заказ';
  }
 });
 authenticateTelegram()
- .then(user_id => {
+ .then(async user_id => {
   window.telegramUserId = user_id;
-  load();
+  const notice = document.querySelector('#notice');
+  let enabled = false;
+  try {
+   enabled = await deliveryEnabled();
+  } catch (error) {
+   notice.textContent = 'Не удалось проверить доступность доставки (' +
+    (error.message || 'ошибка') + '). Обновите страницу.';
+   notice.style.display = 'block';
+   return;
+  }
+  if (!enabled) {
+   notice.textContent = 'Доставка временно недоступна.';
+   notice.style.display = 'block';
+   return;
+  }
+  notice.textContent = 'Загружаем меню…';
+  notice.style.display = 'block';
+  await load();
  })
  .catch(error => {
-  document.querySelector('#notice').textContent =
+  const notice = document.querySelector('#notice');
+  notice.textContent =
    error.message || 'Ошибка авторизации Telegram';
+  notice.style.display = 'block';
  });
 </script></body></html>"""
 

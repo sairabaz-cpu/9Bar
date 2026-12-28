@@ -1,19 +1,74 @@
-from datetime import datetime
-from zoneinfo import ZoneInfo
-from uuid import uuid4, UUID, uuid5, NAMESPACE_URL
-from typing import List
+import asyncio
 from contextlib import asynccontextmanager
-from app.order_store import ensure_schema
-from app.order_store import create_attempt, update_attempt
+from datetime import datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import List
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException, Request, Depends, Header
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 
+from app.admin_catalog import filter_public_catalog, router as admin_router
 from app.config import settings
-from app.telegram_auth import validate_init_data
-from app.resto_client import RestoClient, RestoAPIError
-from app.admin_catalog import router as admin_router, filter_public_catalog
+from app.delivery_client import DeliveryAPIError, DeliveryClient
+from app.delivery_service import (
+    PAYMENT_METHODS,
+    DeliveryOrderError,
+    build_delivery_order,
+    extract_delivery_order_result,
+    normalize_delivery_catalog,
+)
 from app.miniapp import router as miniapp_router
+from app.order_store import (
+    create_attempt,
+    ensure_schema,
+    get_attempt,
+    update_attempt,
+)
+from app.rate_limit import SlidingWindowLimiter
+from app.resto_client import RestoAPIError, RestoClient
+from app.telegram_auth import validate_init_data
+
+MOSCOW_TZ = ZoneInfo("Europe/Moscow")
+MAX_PRODUCT_QUANTITY = Decimal("50")
+MONEY_STEP = Decimal("0.01")
+
+# Лимиты хранятся в памяти процесса. Для нескольких воркеров нужен Redis/внешний limiter.
+AUTH_REQUEST_LIMIT = SlidingWindowLimiter(limit=30, window_seconds=60)
+AUTH_VALIDATION_LIMIT = SlidingWindowLimiter(limit=120, window_seconds=60)
+MENU_LIMIT = SlidingWindowLimiter(limit=60, window_seconds=60)
+PREVIEW_LIMIT = SlidingWindowLimiter(limit=20, window_seconds=60)
+SUBMIT_LIMIT = SlidingWindowLimiter(limit=10, window_seconds=60)
+ORDER_READ_LIMIT = SlidingWindowLimiter(limit=60, window_seconds=60)
+
+
+def reset_rate_limits() -> None:
+    for limiter in (
+        AUTH_REQUEST_LIMIT,
+        AUTH_VALIDATION_LIMIT,
+        MENU_LIMIT,
+        PREVIEW_LIMIT,
+        SUBMIT_LIMIT,
+        ORDER_READ_LIMIT,
+    ):
+        limiter.reset()
+
+
+def _client_key(request: Request, prefix: str) -> str:
+    host = request.client.host if request.client else "unknown"
+    return f"{prefix}:{host}"
+
+
+def _consume_or_429(limiter: SlidingWindowLimiter, key: str) -> None:
+    allowed, retry_after = limiter.consume(key)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Слишком много запросов. Повторите попытку позже.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -24,7 +79,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="9Bar Online API",
-    version="0.5.0",
+    version="0.6.0",
     lifespan=lifespan
 )
 
@@ -37,15 +92,50 @@ async def root():
     return {"status": "ok", "message": "9Bar API работает"}
 
 
+def _require_resto_enabled() -> None:
+    if not settings.resto_enabled:
+        raise HTTPException(
+            status_code=503,
+            detail="Самовывоз (Resto) временно отключён",
+        )
+
+
 def client():
     try:
         return RestoClient()
     except RestoAPIError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
+
+def delivery_client():
+    if not settings.delivery_api_token:
+        raise HTTPException(
+            status_code=503,
+            detail="DELIVERY_API_TOKEN не настроен",
+        )
+    try:
+        return DeliveryClient()
+    except DeliveryAPIError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
 async def require_telegram_user(
-    x_telegram_init_data: str = Header(...)
-):
+    request: Request,
+    x_telegram_init_data: str | None = Header(
+        default=None,
+        alias="X-Telegram-Init-Data",
+    ),
+) -> int:
+    _consume_or_429(
+        AUTH_VALIDATION_LIMIT,
+        _client_key(request, "telegram-validation"),
+    )
+    if not x_telegram_init_data:
+        raise HTTPException(
+            status_code=401,
+            detail="Требуется авторизация Telegram"
+        )
+
     try:
         auth = validate_init_data(
             x_telegram_init_data,
@@ -64,18 +154,13 @@ async def require_telegram_user(
 async def health():
     return {"status": "ok", "service": "9bar-online"}
 
-@app.get("/integration/resto/stores")
-async def get_stores():
-    try:
-        return await client().stores()
-    except RestoAPIError as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
-
 
 @app.get("/integration/resto/menu")
 async def get_menu(
     user_id: int = Depends(require_telegram_user)
 ):
+    _consume_or_429(MENU_LIMIT, f"user:{user_id}")
+    _require_resto_enabled()
     if not settings.store_uuid:
         raise HTTPException(status_code=503, detail="RESTO_STORE_UUID не настроен")
     try:
@@ -85,13 +170,62 @@ async def get_menu(
     return filter_public_catalog(raw or [])
 
 
+def _delivery_ready() -> bool:
+    return bool(
+        settings.delivery_enabled
+        and settings.delivery_api_token
+        and settings.delivery_store_uuid
+    )
+
+
+@app.get("/integration/delivery/config")
+async def get_delivery_config(
+    user_id: int = Depends(require_telegram_user)
+):
+    _consume_or_429(MENU_LIMIT, f"delivery-config:{user_id}")
+    return {"enabled": _delivery_ready()}
+
+
+@app.get("/integration/delivery/menu")
+async def get_delivery_menu(
+    user_id: int = Depends(require_telegram_user)
+):
+    _consume_or_429(MENU_LIMIT, f"delivery-menu:{user_id}")
+    if not settings.delivery_enabled:
+        raise HTTPException(status_code=503, detail="Доставка временно отключена")
+    if not settings.delivery_store_uuid:
+        raise HTTPException(
+            status_code=503,
+            detail="DELIVERY_STORE_UUID не настроен",
+        )
+
+    delivery = delivery_client()
+    try:
+        menu_raw, groups_raw = await asyncio.gather(
+            delivery.menu(settings.delivery_store_uuid),
+            delivery.groups(settings.delivery_store_uuid),
+        )
+    except DeliveryAPIError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    return normalize_delivery_catalog(menu_raw, groups_raw)
+
+
 class CartPosition(BaseModel):
     product_uuid: str = Field(min_length=1, max_length=100)
     quantity: float = Field(gt=0, le=50)
+
+
 class TelegramAuthRequest(BaseModel):
     init_data: str = Field(min_length=1, max_length=10000)
+
+
 @app.post("/telegram/auth")
-async def telegram_auth(body: TelegramAuthRequest):
+async def telegram_auth(body: TelegramAuthRequest, request: Request):
+    _consume_or_429(
+        AUTH_REQUEST_LIMIT,
+        _client_key(request, "telegram-auth"),
+    )
     try:
         auth = validate_init_data(
             body.init_data,
@@ -119,60 +253,85 @@ class OrderPreviewRequest(BaseModel):
     @classmethod
     def strip_values(cls, value: str) -> str:
         return value.strip()
+
+
 class OrderSubmitRequest(OrderPreviewRequest):
     request_key: UUID
-def order_payload_hash(payload: dict) -> str:
-    import hashlib
-    import json
-
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":")
-    ).encode("utf-8")
-
-    return hashlib.sha256(encoded).hexdigest()
 
 
-@app.post("/orders/preview")
-async def preview_order(
-    body: OrderPreviewRequest,
-    user_id: int = Depends(require_telegram_user)
-):
-    """Safely validate and prepare an order; this endpoint NEVER sends it to Resto."""
+def _parse_price(product: dict) -> Decimal:
+    try:
+        price = Decimal(str(product.get("price")))
+    except (InvalidOperation, TypeError, ValueError):
+        raise HTTPException(
+            status_code=502,
+            detail=f"У товара {product.get('name') or product.get('uuid')} некорректная цена.",
+        )
+    if not price.is_finite() or price < 0:
+        raise HTTPException(
+            status_code=502,
+            detail="Некорректная цена товара"
+        )
+    try:
+        return price.quantize(MONEY_STEP, rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        raise HTTPException(
+            status_code=502,
+            detail="Некорректная цена товара"
+        )
 
+
+def _aggregate_positions(positions) -> list[tuple[str, Decimal]]:
+    totals: dict[str, Decimal] = {}
+    order: list[str] = []
+    for position in positions:
+        quantity = Decimal(str(position.quantity))
+        if position.product_uuid not in totals:
+            totals[position.product_uuid] = Decimal("0")
+            order.append(position.product_uuid)
+        totals[position.product_uuid] += quantity
+        if totals[position.product_uuid] > MAX_PRODUCT_QUANTITY:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Слишком большое количество товара "
+                    f"{position.product_uuid}: максимум {int(MAX_PRODUCT_QUANTITY)}"
+                ),
+            )
+    return [(product_uuid, totals[product_uuid]) for product_uuid in order]
+
+
+async def _prepare_order(body: OrderPreviewRequest) -> dict:
+    """Проверяет заказ по актуальному меню. Ничего не отправляет в Resto."""
+
+    _require_resto_enabled()
     if not settings.store_uuid:
         raise HTTPException(
             status_code=503,
             detail="RESTO_STORE_UUID не настроен"
         )
 
-    moscow_tz = ZoneInfo("Europe/Moscow")
-
     try:
         pickup_dt = datetime.fromisoformat(
             body.pickup_time.replace("Z", "+00:00")
         )
-
         if pickup_dt.tzinfo is None:
-            pickup_dt = pickup_dt.replace(tzinfo=moscow_tz)
+            pickup_dt = pickup_dt.replace(tzinfo=MOSCOW_TZ)
         else:
-            pickup_dt = pickup_dt.astimezone(moscow_tz)
-
+            pickup_dt = pickup_dt.astimezone(MOSCOW_TZ)
     except ValueError:
         raise HTTPException(
             status_code=422,
             detail="Некорректное время самовывоза"
         )
 
-    if pickup_dt <= datetime.now(moscow_tz):
+    if pickup_dt <= datetime.now(MOSCOW_TZ):
         raise HTTPException(
             status_code=422,
             detail="Время самовывоза должно быть в будущем"
         )
 
-    pickup_time_moscow = pickup_dt.isoformat(timespec="minutes")
+    pickup_time_moscow = pickup_dt.isoformat(timespec="seconds")
 
     if not body.customer_name:
         raise HTTPException(
@@ -185,6 +344,8 @@ async def preview_order(
             status_code=422,
             detail="Проверьте номер телефона"
         )
+
+    requested_positions = _aggregate_positions(body.positions)
 
     try:
         raw = await client().menu(settings.store_uuid)
@@ -200,40 +361,36 @@ async def preview_order(
     }
 
     normalized = []
-    total = 0.0
+    total = Decimal("0")
 
-    for position in body.positions:
-        product = available.get(position.product_uuid)
-
+    for product_uuid, quantity in requested_positions:
+        product = available.get(product_uuid)
         if not product:
             raise HTTPException(
                 status_code=409,
-                detail=f"Товар {position.product_uuid} больше недоступен. Обновите меню.",
+                detail=f"Товар {product_uuid} больше недоступен. Обновите меню.",
             )
 
+        price = _parse_price(product)
         try:
-            price = float(product.get("price"))
-        except (TypeError, ValueError):
-            raise HTTPException(
-                status_code=502,
-                detail=f"У товара {product.get('name') or position.product_uuid} некорректная цена.",
+            line_total = (price * quantity).quantize(
+                MONEY_STEP, rounding=ROUND_HALF_UP
             )
-
-        if price < 0:
+            total = (total + line_total).quantize(
+                MONEY_STEP, rounding=ROUND_HALF_UP
+            )
+        except InvalidOperation:
             raise HTTPException(
                 status_code=502,
                 detail="Некорректная цена товара"
             )
 
-        line_total = round(price * position.quantity, 2)
-        total = round(total + line_total, 2)
-
         normalized.append({
             "product_uuid": str(product["uuid"]),
             "product_name": product.get("name") or product.get("fullname") or "Товар",
-            "price": price,
-            "priceWithDiscount": price,
-            "quantity": position.quantity,
+            "price": float(price),
+            "priceWithDiscount": float(price),
+            "quantity": float(quantity),
         })
 
     comment = (
@@ -254,16 +411,31 @@ async def preview_order(
         "pickup_time_moscow": pickup_time_moscow,
         "sent": False,
         "message": "Проверка пройдена. Заказ пока НЕ отправлен в «Мой Ресторан».",
-        "total": total,
+        "total": float(total),
         "items_count": len(normalized),
         "prepared_order": payload,
     }
+
+
+@app.post("/orders/preview")
+async def preview_order(
+    body: OrderPreviewRequest,
+    user_id: int = Depends(require_telegram_user)
+):
+    """Safely validate and prepare an order; this endpoint NEVER sends it to Resto."""
+    _consume_or_429(PREVIEW_LIMIT, f"user:{user_id}")
+    _require_resto_enabled()
+    return await _prepare_order(body)
+
 
 @app.post("/orders/submit")
 async def submit_order(
     body: OrderSubmitRequest,
     user_id: int = Depends(require_telegram_user)
 ):
+    _consume_or_429(SUBMIT_LIMIT, f"user:{user_id}")
+    _require_resto_enabled()
+
     if not settings.orders_enabled:
         raise HTTPException(
             status_code=503,
@@ -276,11 +448,7 @@ async def submit_order(
             detail="RESTO_STORE_UUID не настроен"
         )
 
-    preview = await preview_order(body, user_id)
-
-    if not preview.get("valid"):
-        raise HTTPException(status_code=422, detail="Заказ не прошёл проверку")
-
+    preview = await _prepare_order(body)
     payload = preview["prepared_order"]
 
     order_uuid = str(
@@ -292,7 +460,8 @@ async def submit_order(
         attempt, is_new = create_attempt(
             str(body.request_key),
             order_uuid,
-            payload
+            payload,
+            user_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
@@ -302,7 +471,9 @@ async def submit_order(
             "sent": attempt["status"] == "sent",
             "status": attempt["status"],
             "message": "Эта попытка уже зарегистрирована. Повторная отправка не выполнялась.",
-            "order_uuid": attempt["order_uuid"]
+            "order_uuid": attempt["order_uuid"],
+            "external_uuid": attempt.get("external_uuid"),
+            "external_number": attempt.get("external_number"),
         }
 
     try:
@@ -310,7 +481,6 @@ async def submit_order(
             settings.store_uuid,
             payload
         )
-
     except Exception as exc:
         update_attempt(
             order_uuid,
@@ -344,12 +514,263 @@ async def submit_order(
         "external_number": external_number,
         "message": "Заказ отправлен в Мой Ресторан"
     }
+
+
+class DeliveryPosition(BaseModel):
+    product_uuid: str = Field(min_length=1, max_length=100)
+    quantity: float = Field(gt=0, le=50)
+
+
+class DeliveryPreviewRequest(BaseModel):
+    customer_name: str = Field(min_length=1, max_length=80)
+    phone: str = Field(min_length=7, max_length=30)
+    address: str = Field(min_length=1, max_length=300)
+    comment: str = Field(default="", max_length=500)
+    delivery_at: str | None = Field(default=None, max_length=50)
+    payment_method: str | None = Field(default=None, max_length=20)
+    positions: List[DeliveryPosition] = Field(min_length=1, max_length=100)
+
+    @field_validator("customer_name", "phone", "address", "comment")
+    @classmethod
+    def strip_delivery_values(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("delivery_at", "payment_method")
+    @classmethod
+    def strip_optional_delivery_values(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        return value or None
+
+
+class DeliverySubmitRequest(DeliveryPreviewRequest):
+    request_key: UUID
+
+
+def _parse_delivery_at(value: str | None) -> tuple[int | None, str | None]:
+    if not value:
+        return None, None
+    try:
+        delivery_dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail="Некорректное время доставки",
+        )
+    if delivery_dt.tzinfo is None:
+        delivery_dt = delivery_dt.replace(tzinfo=MOSCOW_TZ)
+    else:
+        delivery_dt = delivery_dt.astimezone(MOSCOW_TZ)
+    if delivery_dt <= datetime.now(MOSCOW_TZ):
+        raise HTTPException(
+            status_code=422,
+            detail="Время доставки должно быть в будущем",
+        )
+    return int(delivery_dt.timestamp()), delivery_dt.isoformat(timespec="seconds")
+
+
+def _delivery_payment_method(body: DeliveryPreviewRequest) -> str:
+    if body.payment_method:
+        method = body.payment_method.strip().lower()
+        if method not in PAYMENT_METHODS:
+            raise HTTPException(
+                status_code=422,
+                detail="Недопустимый способ оплаты",
+            )
+        return method
+
+    method = (settings.delivery_payment_method or "cash").strip().lower()
+    if method not in PAYMENT_METHODS:
+        raise HTTPException(
+            status_code=503,
+            detail="Некорректный DELIVERY_PAYMENT_METHOD",
+        )
+    return method
+
+
+async def _prepare_delivery_order(
+    body: DeliveryPreviewRequest,
+    order_uuid: str,
+) -> dict:
+    """Проверяет заказ доставки по меню Delivery API. Ничего не отправляет."""
+
+    if not settings.delivery_enabled:
+        raise HTTPException(status_code=503, detail="Доставка временно отключена")
+    if not settings.delivery_store_uuid:
+        raise HTTPException(
+            status_code=503,
+            detail="DELIVERY_STORE_UUID не настроен",
+        )
+    if not body.customer_name:
+        raise HTTPException(status_code=422, detail="Укажите имя")
+    if len("".join(ch for ch in body.phone if ch.isdigit())) < 7:
+        raise HTTPException(status_code=422, detail="Проверьте номер телефона")
+    if len(body.address) < 5:
+        raise HTTPException(
+            status_code=422,
+            detail="Укажите адрес доставки полностью",
+        )
+
+    delivery_at_ts, delivery_at_moscow = _parse_delivery_at(body.delivery_at)
+    payment_method = _delivery_payment_method(body)
+    requested_positions = _aggregate_positions(body.positions)
+
+    delivery = delivery_client()
+    try:
+        menu_raw = await delivery.menu(settings.delivery_store_uuid)
+    except DeliveryAPIError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    try:
+        prepared = build_delivery_order(
+            order_uuid=order_uuid,
+            store_uuid=settings.delivery_store_uuid,
+            customer_name=body.customer_name,
+            phone=body.phone,
+            address=body.address,
+            comment=body.comment,
+            payment_method=payment_method,
+            delivery_at=delivery_at_ts,
+            requested_positions=requested_positions,
+            menu_raw=menu_raw,
+        )
+    except DeliveryOrderError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+    prepared["delivery_at"] = delivery_at_ts
+    prepared["delivery_at_moscow"] = delivery_at_moscow
+    prepared["payment_method"] = payment_method
+    return prepared
+
+
+@app.post("/delivery/preview")
+async def preview_delivery_order(
+    body: DeliveryPreviewRequest,
+    user_id: int = Depends(require_telegram_user)
+):
+    _consume_or_429(PREVIEW_LIMIT, f"delivery-preview:{user_id}")
+    prepared = await _prepare_delivery_order(body, str(uuid4()))
+    return {
+        "valid": True,
+        "sent": False,
+        "total": float(prepared["total"]),
+        "items_count": len(prepared["items"]),
+        "items": prepared["items"],
+        "delivery_at": prepared["delivery_at"],
+        "delivery_at_moscow": prepared["delivery_at_moscow"],
+        "payment_method": prepared["payment_method"],
+        "message": "Проверка пройдена. Заказ пока НЕ отправлен в Delivery API.",
+        "prepared_order": prepared["payload"]["order"],
+        "prepared_client": prepared["payload"]["client"],
+    }
+
+
+@app.post("/delivery/submit")
+async def submit_delivery_order(
+    body: DeliverySubmitRequest,
+    user_id: int = Depends(require_telegram_user)
+):
+    _consume_or_429(SUBMIT_LIMIT, f"delivery-submit:{user_id}")
+
+    order_uuid = str(
+        uuid5(NAMESPACE_URL, f"9bar-delivery:{body.request_key}")
+    )
+    prepared = await _prepare_delivery_order(body, order_uuid)
+    payload = prepared["payload"]
+
+    try:
+        attempt, is_new = create_attempt(
+            str(body.request_key),
+            order_uuid,
+            payload,
+            user_id,
+            order_type="delivery",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    if not is_new:
+        return {
+            "sent": attempt["status"] == "sent",
+            "status": attempt["status"],
+            "message": "Эта попытка уже зарегистрирована. Повторная отправка не выполнялась.",
+            "order_uuid": attempt["order_uuid"],
+            "external_uuid": attempt.get("external_uuid"),
+            "external_number": attempt.get("external_number"),
+        }
+
+    try:
+        result = await delivery_client().save_order(
+            payload["order"],
+            payload["client"],
+        )
+    except Exception as exc:
+        update_attempt(
+            order_uuid,
+            "unknown",
+            error_message=str(exc)[:1000],
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Результат отправки неизвестен. Не повторяйте заказ автоматически.",
+        )
+
+    external_uuid, external_number, delivery_status, api_total = (
+        extract_delivery_order_result(result)
+    )
+    update_attempt(
+        order_uuid,
+        "sent",
+        external_uuid=external_uuid or order_uuid,
+        external_number=external_number,
+    )
+
+    return {
+        "sent": True,
+        "status": "sent",
+        "order_uuid": order_uuid,
+        "external_uuid": external_uuid or order_uuid,
+        "external_number": external_number,
+        "delivery_status": delivery_status,
+        "total": float(prepared["total"]),
+        "api_total": api_total,
+        "message": "Заказ доставки отправлен в Delivery API",
+    }
+
+
 @app.get("/orders/{order_uuid}")
-async def get_order(order_uuid: str):
+async def get_order(
+    order_uuid: UUID,
+    user_id: int = Depends(require_telegram_user)
+):
+    _consume_or_429(ORDER_READ_LIMIT, f"user:{user_id}")
+
+    attempt = get_attempt(str(order_uuid))
+    if not attempt or attempt.get("telegram_user_id") != user_id:
+        raise HTTPException(status_code=404, detail="Заказ не найден")
+
+    if attempt["status"] != "sent":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Заказ ещё не подтверждён как отправленный "
+                f"(статус: {attempt['status']})"
+            ),
+        )
+
+    if attempt.get("order_type") == "delivery":
+        try:
+            return await delivery_client().order(str(order_uuid))
+        except DeliveryAPIError as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+
+    _require_resto_enabled()
     if not settings.store_uuid:
         raise HTTPException(status_code=503, detail="RESTO_STORE_UUID не настроен")
+
     try:
-        return await client().get_order(settings.store_uuid, order_uuid)
+        return await client().get_order(settings.store_uuid, str(order_uuid))
     except RestoAPIError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
 

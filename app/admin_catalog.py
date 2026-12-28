@@ -6,18 +6,32 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from app.config import settings
-from app.resto_client import RestoClient, RestoAPIError
 from app.delivery_client import DeliveryClient, DeliveryAPIError
+from app.delivery_service import extract_delivery_order_result
+from app.order_store import (
+    ALLOWED_ORDER_TYPES,
+    ALLOWED_STATUSES,
+    get_attempt,
+    list_attempts,
+    update_attempt,
+)
+from app.rate_limit import SlidingWindowLimiter
+from app.resto_client import RestoClient, RestoAPIError
 
 router = APIRouter()
 SESSION_COOKIE = "9bar_admin_session"
 SESSION_TTL = 12 * 60 * 60
+UNCATEGORIZED_ID = "__uncategorized__"
+UNCATEGORIZED_NAME = "Без категории"
+
+login_failures = SlidingWindowLimiter(limit=5, window_seconds=15 * 60)
 
 
 def _db_path() -> Path:
@@ -28,7 +42,7 @@ def _db_path() -> Path:
 def _connect() -> sqlite3.Connection:
     path = _db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path)
+    db = sqlite3.connect(path, timeout=15)
     db.row_factory = sqlite3.Row
     db.execute("""
         CREATE TABLE IF NOT EXISTS product_visibility (
@@ -82,9 +96,16 @@ def _valid_session(request: Request) -> bool:
         return False
 
 
-def _require_admin(request: Request) -> None:
+def require_admin(request: Request) -> None:
     if not _valid_session(request):
         raise HTTPException(status_code=401, detail="Требуется вход администратора")
+
+
+def _rate_limit_key(request: Request, prefix: str) -> str:
+    host = request.client.host if request.client else "unknown"
+    return f"{prefix}:{host}"
+
+
 def _delivery_client():
     try:
         return DeliveryClient()
@@ -95,9 +116,29 @@ def _delivery_client():
         )
 
 
+def _require_resto_enabled() -> None:
+    if not settings.resto_enabled:
+        raise HTTPException(
+            status_code=503,
+            detail="Самовывоз (Resto) временно отключён",
+        )
+
+
+@router.get("/admin/api/resto/stores")
+async def resto_stores(request: Request):
+    require_admin(request)
+    _require_resto_enabled()
+    if not settings.resto_api_token:
+        raise HTTPException(status_code=503, detail="RESTO_API_TOKEN не настроен")
+    try:
+        return await RestoClient().stores()
+    except RestoAPIError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
 @router.get("/admin/api/delivery/stores")
 async def delivery_stores(request: Request):
-    _require_admin(request)
+    require_admin(request)
 
     try:
         return await _delivery_client().stores()
@@ -110,7 +151,7 @@ async def delivery_stores(request: Request):
 
 @router.get("/admin/api/delivery/menu")
 async def delivery_menu(request: Request):
-    _require_admin(request)
+    require_admin(request)
 
     if not settings.delivery_store_uuid:
         raise HTTPException(
@@ -131,7 +172,7 @@ async def delivery_menu(request: Request):
 
 @router.get("/admin/api/delivery/groups")
 async def delivery_groups(request: Request):
-    _require_admin(request)
+    require_admin(request)
 
     if not settings.delivery_store_uuid:
         raise HTTPException(
@@ -149,14 +190,163 @@ async def delivery_groups(request: Request):
             detail=str(exc)
         )
 
+
+@router.get("/admin/api/delivery/orders")
+async def delivery_orders(
+    request: Request,
+    client_uuid: str | None = None,
+):
+    require_admin(request)
+
+    try:
+        return await _delivery_client().orders(client_uuid=client_uuid)
+    except DeliveryAPIError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc)
+        )
+
+
+@router.get("/admin/api/delivery/orders/{order_uuid}")
+async def delivery_order(order_uuid: UUID, request: Request):
+    require_admin(request)
+
+    try:
+        return await _delivery_client().order(str(order_uuid))
+    except DeliveryAPIError as exc:
+        if exc.status_code == 404:
+            raise HTTPException(
+                status_code=404,
+                detail="Заказ не найден в Delivery API",
+            )
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc)
+        )
+
+
+@router.patch("/admin/api/delivery/orders/{order_uuid}/cancel")
+async def cancel_delivery_order(order_uuid: UUID, request: Request):
+    require_admin(request)
+
+    try:
+        return await _delivery_client().cancel_order(str(order_uuid))
+    except DeliveryAPIError as exc:
+        if exc.status_code == 404:
+            raise HTTPException(
+                status_code=404,
+                detail="Заказ не найден в Delivery API",
+            )
+        if exc.status_code == 409:
+            raise HTTPException(status_code=409, detail=str(exc))
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc)
+        )
+
+
+@router.get("/admin/api/orders")
+async def admin_orders(
+    request: Request,
+    status: str | None = None,
+    order_type: str | None = None,
+    limit: int = 100,
+):
+    require_admin(request)
+    if status is not None and status not in ALLOWED_STATUSES:
+        raise HTTPException(status_code=422, detail="Недопустимый статус заказа")
+    if order_type is not None and order_type not in ALLOWED_ORDER_TYPES:
+        raise HTTPException(status_code=422, detail="Недопустимый тип заказа")
+    try:
+        attempts = list_attempts(
+            status=status,
+            limit=limit,
+            order_type=order_type,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {"orders": attempts}
+
+
+@router.post("/admin/api/orders/{order_uuid}/reconcile")
+async def reconcile_order(order_uuid: UUID, request: Request):
+    require_admin(request)
+
+    attempt = get_attempt(str(order_uuid))
+    if not attempt:
+        raise HTTPException(status_code=404, detail="Заказ не найден в журнале")
+    if attempt["status"] == "sent":
+        return {
+            "order": attempt,
+            "message": "Заказ уже отмечен как отправленный.",
+        }
+
+    if attempt.get("order_type") == "delivery":
+        try:
+            result = await _delivery_client().order(str(order_uuid))
+        except DeliveryAPIError as exc:
+            if exc.status_code == 404:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Заказ не найден в Delivery API. Статус не изменён.",
+                )
+            raise HTTPException(status_code=502, detail=str(exc))
+
+        external_uuid, external_number, _, _ = extract_delivery_order_result(result)
+        update_attempt(
+            str(order_uuid),
+            "sent",
+            external_uuid=external_uuid or str(order_uuid),
+            external_number=external_number,
+        )
+        return {
+            "order": get_attempt(str(order_uuid)),
+            "message": "Заказ найден в Delivery API, статус обновлён на sent.",
+        }
+
+    _require_resto_enabled()
+    if not settings.store_uuid:
+        raise HTTPException(status_code=503, detail="RESTO_STORE_UUID не настроен")
+
+    if not settings.resto_api_token:
+        raise HTTPException(status_code=503, detail="RESTO_API_TOKEN не настроен")
+
+    try:
+        result = await RestoClient().get_order(settings.store_uuid, str(order_uuid))
+    except RestoAPIError as exc:
+        if exc.status_code == 404:
+            raise HTTPException(
+                status_code=409,
+                detail="Заказ не найден в «Мой Ресторан». Статус не изменён.",
+            )
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    external_uuid = None
+    external_number = None
+    if isinstance(result, dict):
+        external_uuid = result.get("uuid") or result.get("id")
+        external_number = result.get("number")
+
+    update_attempt(
+        str(order_uuid),
+        "sent",
+        external_uuid=external_uuid,
+        external_number=external_number,
+    )
+    return {
+        "order": get_attempt(str(order_uuid)),
+        "message": "Заказ найден в «Мой Ресторан», статус обновлён на sent.",
+    }
+
+
 class LoginBody(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 
 class CatalogSettingsBody(BaseModel):
-    visible_products: list[str]
-    hidden_categories: list[str] = []
-    category_order: list[str] = []
+    visible_products: list[str] = Field(default_factory=list, max_length=5000)
+    hidden_categories: list[str] = Field(default_factory=list, max_length=5000)
+    category_order: list[str] = Field(default_factory=list, max_length=5000)
 
 
 def _category_ids(item: dict[str, Any]) -> list[str]:
@@ -176,22 +366,50 @@ def _category_ids(item: dict[str, Any]) -> list[str]:
     return result
 
 
+def _resolve_category_id(item: dict[str, Any], group_ids: set[str]) -> str | None:
+    """Выбирает категорию так же, как Mini App: parentUuid, затем ближайший родитель."""
+    parent = item.get("parentUuid")
+    if parent and str(parent) in group_ids:
+        return str(parent)
+    for value in reversed(_category_ids(item)):
+        if value in group_ids:
+            return value
+    return None
+
+
+def _product_view(product: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "uuid": str(product.get("uuid")),
+        "name": product.get("name") or product.get("fullname") or "Без названия",
+        "fullname": product.get("fullname") or product.get("name") or "",
+        "price": product.get("price"),
+        "measure_name": product.get("measure_name"),
+    }
+
+
 def _catalog_groups(raw: list[dict[str, Any]]) -> tuple[list[dict], list[dict]]:
-    groups = [x for x in raw if x.get("group") is True]
+    groups = [
+        x for x in raw
+        if isinstance(x, dict) and x.get("group") is True and x.get("uuid")
+    ]
     products = [
         x for x in raw
-        if x.get("group") is not True
+        if isinstance(x, dict)
+        and x.get("group") is not True
         and x.get("uuid")
         and x.get("allowToSell") is not False
         and x.get("isUnavailable") is not True
     ]
     group_ids = {str(x.get("uuid")) for x in groups}
     buckets: dict[str, list[dict]] = {gid: [] for gid in group_ids}
+    uncategorized = []
+
     for product in products:
-        candidates = _category_ids(product)
-        category_id = next((x for x in reversed(candidates) if x in group_ids), None)
+        category_id = _resolve_category_id(product, group_ids)
         if category_id:
             buckets[category_id].append(product)
+        else:
+            uncategorized.append(product)
 
     categories = []
     for group in groups:
@@ -199,35 +417,15 @@ def _catalog_groups(raw: list[dict[str, Any]]) -> tuple[list[dict], list[dict]]:
         categories.append({
             "uuid": gid,
             "name": group.get("name") or group.get("fullname") or "Категория",
-            "products": [
-                {
-                    "uuid": str(p.get("uuid")),
-                    "name": p.get("name") or p.get("fullname") or "Без названия",
-                    "fullname": p.get("fullname") or p.get("name") or "",
-                    "price": p.get("price"),
-                    "measure_name": p.get("measure_name"),
-                }
-                for p in buckets.get(gid, [])
-            ],
+            "products": [_product_view(p) for p in buckets.get(gid, [])],
         })
 
     # Products without a recognized parent category remain manageable.
-    assigned = {p["uuid"] for c in categories for p in c["products"]}
-    uncategorized = [
-        {
-            "uuid": str(p.get("uuid")),
-            "name": p.get("name") or p.get("fullname") or "Без названия",
-            "fullname": p.get("fullname") or p.get("name") or "",
-            "price": p.get("price"),
-            "measure_name": p.get("measure_name"),
-        }
-        for p in products if str(p.get("uuid")) not in assigned
-    ]
     if uncategorized:
         categories.append({
-            "uuid": "__uncategorized__",
-            "name": "Без категории",
-            "products": uncategorized,
+            "uuid": UNCATEGORIZED_ID,
+            "name": UNCATEGORIZED_NAME,
+            "products": [_product_view(p) for p in uncategorized],
         })
     return categories, products
 
@@ -255,15 +453,28 @@ async def admin_page():
 
 
 @router.post("/admin/api/login")
-async def admin_login(body: LoginBody, response: Response):
+async def admin_login(body: LoginBody, request: Request, response: Response):
     configured = os.getenv("ADMIN_PASSWORD", "")
     if not configured:
         raise HTTPException(
             status_code=503,
             detail="Настройте ADMIN_PASSWORD в переменных окружения Bothost",
         )
+
+    key = _rate_limit_key(request, "login")
+    allowed, retry_after = login_failures.check(key)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Слишком много неудачных попыток входа. Повторите попытку позже.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     if not hmac.compare_digest(body.password, configured):
+        login_failures.record(key)
         raise HTTPException(status_code=401, detail="Неверный пароль")
+
+    login_failures.reset(key)
     response.set_cookie(
         SESSION_COOKIE,
         _make_session(),
@@ -284,9 +495,12 @@ async def admin_logout(response: Response):
 
 @router.get("/admin/api/catalog")
 async def admin_catalog(request: Request):
-    _require_admin(request)
+    require_admin(request)
+    _require_resto_enabled()
     if not settings.store_uuid:
         raise HTTPException(status_code=503, detail="RESTO_STORE_UUID не настроен")
+    if not settings.resto_api_token:
+        raise HTTPException(status_code=503, detail="RESTO_API_TOKEN не настроен")
     try:
         raw = await RestoClient().menu(settings.store_uuid)
     except RestoAPIError as exc:
@@ -301,13 +515,16 @@ async def admin_catalog(request: Request):
             {**p, "visible": p["uuid"] in visible_products}
             for p in category["products"]
         ]
-    categories.sort(key=lambda c: (order.get(c["uuid"], 10**9), c["name"].casefold()))
+    categories.sort(
+        key=lambda c: (order.get(c["uuid"], 10**9), c["name"].casefold())
+    )
     return {"categories": categories}
 
 
 @router.put("/admin/api/catalog")
 async def save_catalog_settings(body: CatalogSettingsBody, request: Request):
-    _require_admin(request)
+    require_admin(request)
+    _require_resto_enabled()
     with _connect() as db:
         db.execute("DELETE FROM product_visibility")
         db.executemany(
@@ -330,15 +547,20 @@ async def save_catalog_settings(body: CatalogSettingsBody, request: Request):
 
 def filter_public_catalog(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Only explicitly selected products are returned to the customer Mini App."""
-    visible_products, hidden_categories, _ = _load_settings()
+    visible_products, hidden_categories, order = _load_settings()
     if not visible_products:
         return []
 
-    groups = {str(x.get("uuid")): x for x in raw if x.get("group") is True}
-    visible_category_ids: set[str] = set()
-    visible_items = []
+    raw_items = [x for x in raw if isinstance(x, dict)]
+    groups = {
+        str(x.get("uuid")): x for x in raw_items
+        if x.get("group") is True and x.get("uuid")
+    }
+    group_ids = set(groups)
+    selected_groups: set[str] = set()
+    visible_items: list[dict[str, Any]] = []
 
-    for item in raw:
+    for item in raw_items:
         if item.get("group") is True:
             continue
         uuid = str(item.get("uuid") or "")
@@ -349,18 +571,35 @@ def filter_public_catalog(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
         category_path = _category_ids(item)
         if any(cid in hidden_categories for cid in category_path):
             continue
-        visible_items.append(item)
-        visible_category_ids.update(cid for cid in category_path if cid in groups)
 
-    # Keep only categories that contain selected products.
-    result = []
-    for item in raw:
-        if item.get("group") is True:
-            if str(item.get("uuid")) in visible_category_ids:
-                result.append(item)
-        elif item in visible_items:
-            result.append(item)
-    return result
+        category_id = _resolve_category_id(item, group_ids)
+        output_item = item
+        if category_id is None:
+            if UNCATEGORIZED_ID in hidden_categories:
+                continue
+            category_id = UNCATEGORIZED_ID
+            output_item = {**item, "parentUuid": UNCATEGORIZED_ID}
+
+        selected_groups.add(category_id)
+        visible_items.append(output_item)
+
+    result_groups: list[dict[str, Any]] = [
+        group for gid, group in groups.items() if gid in selected_groups
+    ]
+    if UNCATEGORIZED_ID in selected_groups:
+        result_groups.append({
+            "uuid": UNCATEGORIZED_ID,
+            "name": UNCATEGORIZED_NAME,
+            "group": True,
+        })
+
+    result_groups.sort(
+        key=lambda group: (
+            order.get(str(group.get("uuid")), 10**9),
+            str(group.get("name") or group.get("fullname") or "").casefold(),
+        )
+    )
+    return [*result_groups, *visible_items]
 
 
 ADMIN_HTML = r"""<!doctype html>
@@ -368,92 +607,168 @@ ADMIN_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>9Bar — управление каталогом</title>
+<title>9Bar — админ-панель</title>
 <style>
 :root{font-family:Arial,sans-serif;color:#171717;background:#f5f5f5}
 *{box-sizing:border-box}body{margin:0;padding:20px}
 .wrap{max-width:850px;margin:auto}.card{background:#fff;border:1px solid #ddd;border-radius:12px;padding:18px;margin:12px 0}
-h1{font-size:24px;margin:4px 0 16px}h2{font-size:18px;margin:0}
-input,button{font:inherit}input[type=password],input[type=search]{width:100%;padding:12px;border:1px solid #bbb;border-radius:8px;margin:8px 0}
+h1{font-size:24px;margin:4px 0 16px}h2{font-size:18px;margin:0 0 10px}
+input,button,select{font:inherit}input[type=password],input[type=search]{width:100%;padding:12px;border:1px solid #bbb;border-radius:8px;margin:8px 0}
+select{padding:10px;border:1px solid #bbb;border-radius:8px;background:#fff}
 button{border:0;border-radius:8px;padding:10px 14px;background:#171717;color:white;cursor:pointer}
-button.secondary{background:#e9e9e9;color:#171717}button:disabled{opacity:.5}
-.row{display:flex;align-items:center;gap:10px}.row .grow{flex:1}
+button.secondary{background:#e9e9e9;color:#171717}button:disabled{opacity:.5;cursor:default}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.row .grow{flex:1;min-width:180px}
+.tabs{display:flex;gap:8px;margin:12px 0;flex-wrap:wrap}
+.tab{background:#e9e9e9;color:#171717}.tab.active{background:#171717;color:#fff}
 .category{border:1px solid #ddd;border-radius:10px;margin:12px 0;background:white;overflow:hidden}
 .cathead{padding:14px;background:#eee;display:flex;align-items:center;gap:10px}
 .products{padding:4px 14px}.product{display:flex;gap:12px;align-items:center;padding:12px 0;border-bottom:1px solid #eee}
-.product:last-child{border:0}.product .name{flex:1}.muted{color:#666;font-size:13px}
-.actions{display:flex;gap:8px;flex-wrap:wrap}.status{margin:10px 0;color:#176b32;min-height:20px}
+.product:last-child{border:0}.product .name{flex:1}.muted{color:#666;font-size:13px;line-height:1.45}
+.actions{display:flex;gap:8px;flex-wrap:wrap}.status{margin:10px 0;color:#176b32;min-height:20px;line-height:1.45}
 .hidden{display:none!important}.price{white-space:nowrap}
+.json-output{white-space:pre-wrap;word-break:break-word;max-height:480px;overflow:auto;background:#f5f5f5;border:1px solid #e3e3e3;border-radius:8px;padding:12px;font-size:12px;line-height:1.45;margin:10px 0 0}
+.order{border:1px solid #ddd;border-radius:10px;margin:10px 0;padding:12px;background:#fff}
+.order-head{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.order-head b{font-size:12px;word-break:break-all;flex:1;min-width:180px}
+.badge{border-radius:20px;padding:4px 9px;font-size:12px;font-weight:700;background:#eee;color:#333}
+.badge.sent{background:#e3f4e7;color:#176b32}.badge.unknown{background:#fff1cc;color:#7a5300}
+.badge.failed{background:#fde7e7;color:#a21b1b}.badge.sending{background:#e7effd;color:#1d4f9a}
+.error-text{color:#a21b1b;font-size:13px;margin-top:8px;line-height:1.45;word-break:break-word}
 @media(max-width:520px){body{padding:10px}.cathead{flex-wrap:wrap}.product{align-items:flex-start}.price{font-size:13px}}
 </style>
 </head>
 <body><div class="wrap">
-<h1>9Bar — управление каталогом</h1>
+<h1>9Bar — админ-панель</h1>
 <section id="login" class="card">
 <h2>Вход администратора</h2>
 <form id="loginForm"><input id="password" type="password" placeholder="Пароль администратора" autocomplete="current-password" required><button>Войти</button></form>
 <div id="loginError" class="status"></div>
 </section>
 <section id="panel" class="hidden">
-<div class="card row"><div class="grow"><b>Каталог</b><div class="muted">Отметь товары, которые должны отображаться покупателям.</div></div><button class="secondary" id="reload">Обновить</button><button class="secondary" id="logout">Выйти</button></div>
-<div class="card"><input id="search" type="search" placeholder="Поиск по товарам и категориям"><div class="actions"><button id="save">Сохранить настройки</button></div><div id="status" class="status"></div></div>
-<div id="categories"></div>
+<div class="card row"><div class="grow"><b>Управление доставкой 9Bar Online</b><div class="muted">Проверка Delivery API и журнал заказов доставки.</div></div><button class="secondary" id="logout" type="button">Выйти</button></div>
+<div class="tabs" role="tablist">
+<button class="tab active" data-tab="delivery" type="button">Доставка</button>
+<button class="tab" data-tab="orders" type="button">Заказы</button>
+</div>
+<section id="tab-delivery">
+<div class="card">
+<h2>Интеграция Delivery API</h2>
+<div class="muted">Проверка подключения и структуры данных точки доставки. Адрес, токен и UUID точки задаются переменными DELIVERY_BASE_URL, DELIVERY_API_TOKEN и DELIVERY_STORE_UUID.</div>
+<div class="actions" style="margin-top:12px">
+<button id="deliveryStores" class="secondary" type="button">Точки доставки</button>
+<button id="deliveryMenu" class="secondary" type="button">Меню доставки</button>
+<button id="deliveryGroups" class="secondary" type="button">Группы доставки</button>
+<button id="deliveryOrders" class="secondary" type="button">Заказы доставки</button>
+</div>
+<div id="deliveryStatus" class="status"></div>
+<pre id="deliveryOutput" class="json-output hidden"></pre>
+</div>
+</section>
+<section id="tab-orders" class="hidden">
+<div class="card">
+<div class="row"><div class="grow"><b>Журнал заказов доставки</b><div class="muted">Попытки отправки в Delivery API. Для статусов sending, unknown и failed доступна сверка с Delivery API.</div></div><select id="orderFilter" aria-label="Фильтр по статусу"><option value="">Все статусы</option><option value="unknown">unknown — неизвестно</option><option value="sending">sending — отправляется</option><option value="failed">failed — ошибка</option><option value="sent">sent — отправлен</option></select><button id="reloadOrders" class="secondary" type="button">Обновить</button></div>
+<div id="ordersStatus" class="status"></div>
+<div id="orders"></div>
+</div>
+</section>
 </section></div>
 <script>
-let catalog=[];
 const $=id=>document.getElementById(id);
 async function api(url,opts={}) {
  const r=await fetch(url,{credentials:'same-origin',headers:{'Content-Type':'application/json',...(opts.headers||{})},...opts});
  let data={};try{data=await r.json()}catch{}
- if(!r.ok) throw new Error(data.detail||('Ошибка HTTP '+r.status));
+ if(!r.ok){const err=new Error(data.detail||('Ошибка HTTP '+r.status));err.status=r.status;throw err;}
  return data;
 }
 function showPanel(on){$('login').classList.toggle('hidden',on);$('panel').classList.toggle('hidden',!on);}
-async function load(){
- $('status').textContent='Загружаю каталог…';
- const data=await api('/admin/api/catalog');catalog=data.categories||[];render();$('status').textContent='';
+function selectTab(name){
+ document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('active',t.dataset.tab===name));
+ ['delivery','orders'].forEach(n=>$('tab-'+n).classList.toggle('hidden',n!==name));
+ if(name==='orders')loadOrders();
 }
-function render(){
- const query=$('search').value.trim().toLowerCase();
- const host=$('categories');host.innerHTML='';
- catalog.forEach((cat,index)=>{
-   const products=cat.products.filter(p=>(cat.name+' '+p.name+' '+p.fullname).toLowerCase().includes(query));
-   if(query && !products.length && !cat.name.toLowerCase().includes(query)) return;
-   const section=document.createElement('section');section.className='category';
-   const head=document.createElement('div');head.className='cathead';
-   const toggle=document.createElement('input');toggle.type='checkbox';toggle.checked=cat.visible;toggle.title='Показывать категорию';
-   toggle.addEventListener('change',()=>{cat.visible=toggle.checked;render()});
-   const title=document.createElement('b');title.className='grow';title.textContent=cat.name+' ('+cat.products.length+')';
-   const up=document.createElement('button');up.className='secondary';up.textContent='↑';up.disabled=index===0;up.onclick=()=>move(index,-1);
-   const down=document.createElement('button');down.className='secondary';down.textContent='↓';down.disabled=index===catalog.length-1;down.onclick=()=>move(index,1);
-   head.append(toggle,title,up,down);section.append(head);
-   const list=document.createElement('div');list.className='products';
-   products.forEach(p=>{
-     const row=document.createElement('label');row.className='product';
-     const cb=document.createElement('input');cb.type='checkbox';cb.checked=p.visible;
-     cb.addEventListener('change',()=>p.visible=cb.checked);
-     const name=document.createElement('span');name.className='name';name.textContent=p.name;
-     const price=document.createElement('span');price.className='price muted';price.textContent=p.price==null?'':String(p.price)+' ₽';
-     row.append(cb,name,price);list.append(row);
-   });
-   section.append(list);host.append(section);
- });
+document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>selectTab(t.dataset.tab));
+function handleAuthError(err){
+ if(err.status===401){showPanel(false);$('loginError').textContent='Сессия истекла. Войдите снова.';}
 }
-function move(i,delta){const j=i+delta;if(j<0||j>=catalog.length)return;[catalog[i],catalog[j]]=[catalog[j],catalog[i]];render();}
 $('loginForm').addEventListener('submit',async e=>{
  e.preventDefault();$('loginError').textContent='';
- try{await api('/admin/api/login',{method:'POST',body:JSON.stringify({password:$('password').value})});$('password').value='';showPanel(true);await load();}
- catch(err){$('loginError').textContent=err.message;}
+ try{await api('/admin/api/login',{method:'POST',body:JSON.stringify({password:$('password').value})});}
+ catch(err){$('loginError').textContent=err.message;return;}
+ $('password').value='';showPanel(true);selectTab('delivery');
 });
-$('reload').onclick=()=>load().catch(e=>$('status').textContent=e.message);
-$('logout').onclick=async()=>{try{await api('/admin/api/logout',{method:'POST'});}finally{showPanel(false);}};
-$('search').oninput=render;
-$('save').onclick=async()=>{
- const visible_products=catalog.flatMap(c=>c.products.filter(p=>p.visible).map(p=>p.uuid));
- const hidden_categories=catalog.filter(c=>!c.visible).map(c=>c.uuid);
- const category_order=catalog.map(c=>c.uuid);
- try{await api('/admin/api/catalog',{method:'PUT',body:JSON.stringify({visible_products,hidden_categories,category_order})});$('status').textContent='Настройки сохранены.';}
- catch(e){$('status').textContent=e.message;}
-};
-(async()=>{try{await load();showPanel(true);}catch(e){if(e.message.includes('401'))showPanel(false);else {$('loginError').textContent=e.message;}}})();
+$('logout').onclick=async()=>{try{await api('/admin/api/logout',{method:'POST'});}finally{showPanel(false);$('orders').innerHTML='';$('ordersStatus').textContent='';$('deliveryOutput').classList.add('hidden');$('deliveryStatus').textContent='';}};
+let deliveryBusy=false;
+function setDeliveryBusy(busy){
+ deliveryBusy=busy;['deliveryStores','deliveryMenu','deliveryGroups','deliveryOrders'].forEach(id=>{$(id).disabled=busy;});
+}
+async function loadDelivery(title,url){
+ if(deliveryBusy)return;
+ const output=$('deliveryOutput'),status=$('deliveryStatus');
+ setDeliveryBusy(true);status.textContent='Загружаю…';output.classList.add('hidden');
+ try{
+   const data=await api(url);
+   let count=null;
+   if(Array.isArray(data))count=data.length;
+   else if(data&&Array.isArray(data.items))count=data.items.length;
+   else if(data&&Array.isArray(data.products))count=data.products.length;
+   else if(data&&Array.isArray(data.orders))count=data.orders.length;
+   status.textContent=title+(count===null?'':' — записей: '+count);
+   output.textContent=JSON.stringify(data,null,2)||'null';
+   output.classList.remove('hidden');
+ }catch(e){
+   if(e.status===401){handleAuthError(e);}
+   else{status.textContent='Ошибка: '+e.message;}
+ }
+ finally{setDeliveryBusy(false);}
+}
+$('deliveryStores').onclick=()=>loadDelivery('Точки доставки','/admin/api/delivery/stores');
+$('deliveryMenu').onclick=()=>loadDelivery('Меню доставки','/admin/api/delivery/menu');
+$('deliveryGroups').onclick=()=>loadDelivery('Группы доставки','/admin/api/delivery/groups');
+$('deliveryOrders').onclick=()=>loadDelivery('Заказы доставки','/admin/api/delivery/orders');
+const STATUS_LABELS={sending:'отправляется',sent:'отправлен',failed:'ошибка',unknown:'неизвестно'};
+function orderNode(order){
+ const card=document.createElement('div');card.className='order';
+ const head=document.createElement('div');head.className='order-head';
+ const badge=document.createElement('span');badge.className='badge '+(order.status||'');badge.textContent=STATUS_LABELS[order.status]||order.status||'';
+ const id=document.createElement('b');id.textContent=order.order_uuid||'';
+ head.append(badge,id);
+ if(order.status!=='sent'){
+   const btn=document.createElement('button');btn.className='secondary';btn.type='button';btn.textContent='Сверить';btn.onclick=()=>reconcileOrder(order.order_uuid,btn);head.append(btn);
+ }
+ const meta=document.createElement('div');meta.className='muted';meta.style.marginTop='8px';
+ meta.textContent='Создан: '+(order.created_at||'—')+' · Обновлён: '+(order.updated_at||'—')+(order.external_number?' · Номер: '+order.external_number:'')+(order.external_uuid?' · UUID: '+order.external_uuid:'');
+ card.append(head,meta);
+ if(order.error_message){const err=document.createElement('div');err.className='error-text';err.textContent='Ошибка: '+order.error_message;card.append(err);}
+ return card;
+}
+async function loadOrders(){
+ const host=$('orders'),status=$('ordersStatus');status.textContent='Загружаю заказы…';host.innerHTML='';
+ try{
+   const filter=$('orderFilter').value;
+   const params=['order_type=delivery'];if(filter)params.push('status='+encodeURIComponent(filter));
+   const data=await api('/admin/api/orders?'+params.join('&'));
+   host.innerHTML='';
+   if(!data.orders||!data.orders.length){status.textContent='Заказов нет.';return;}
+   status.textContent='Показано: '+data.orders.length;
+   data.orders.forEach(o=>host.append(orderNode(o)));
+ }catch(e){
+   if(e.status===401){handleAuthError(e);}
+   else{status.textContent='Ошибка: '+e.message;}
+ }
+}
+async function reconcileOrder(orderUuid,button){
+ button.disabled=true;const status=$('ordersStatus');status.textContent='Сверяю заказ '+orderUuid+'…';
+ try{
+   const result=await api('/admin/api/orders/'+encodeURIComponent(orderUuid)+'/reconcile',{method:'POST'});
+   const message=result.message||'Готово';
+   await loadOrders();
+   $('ordersStatus').textContent=message+' · '+$('ordersStatus').textContent;
+ }catch(e){
+   if(e.status===401){handleAuthError(e);}
+   else{status.textContent='Ошибка: '+e.message;}
+   button.disabled=false;
+ }
+}
+$('orderFilter').onchange=loadOrders;
+$('reloadOrders').onclick=loadOrders;
+(async()=>{try{await api('/admin/api/orders?limit=1');showPanel(true);selectTab('delivery');}catch(e){if(e.status===401){showPanel(false);return;}showPanel(true);selectTab('delivery');$('deliveryStatus').textContent='Ошибка: '+e.message;}})();
 </script></body></html>"""
