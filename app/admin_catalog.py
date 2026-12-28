@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import json
@@ -14,7 +15,11 @@ from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.delivery_client import DeliveryClient, DeliveryAPIError
-from app.delivery_service import extract_delivery_order_result
+from app.delivery_service import (
+    extract_delivery_order_result,
+    find_delivery_order_in_list,
+    normalize_delivery_catalog,
+)
 from app.order_store import (
     ALLOWED_ORDER_TYPES,
     ALLOWED_STATUSES,
@@ -59,6 +64,22 @@ def _connect() -> sqlite3.Connection:
     db.execute("""
         CREATE TABLE IF NOT EXISTS category_order (
             category_uuid TEXT PRIMARY KEY,
+            position INTEGER NOT NULL
+        )
+    """)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS delivery_hidden_products (
+            product_uuid TEXT PRIMARY KEY
+        )
+    """)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS delivery_hidden_groups (
+            group_uuid TEXT PRIMARY KEY
+        )
+    """)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS delivery_group_order (
+            group_uuid TEXT PRIMARY KEY,
             position INTEGER NOT NULL
         )
     """)
@@ -191,6 +212,32 @@ async def delivery_groups(request: Request):
         )
 
 
+@router.get("/admin/api/delivery/catalog")
+async def delivery_catalog(request: Request):
+    require_admin(request)
+
+    if not settings.delivery_store_uuid:
+        raise HTTPException(
+            status_code=503,
+            detail="DELIVERY_STORE_UUID не настроен",
+        )
+
+    delivery = _delivery_client()
+    try:
+        menu_raw, groups_raw = await asyncio.gather(
+            delivery.menu(settings.delivery_store_uuid),
+            delivery.groups(settings.delivery_store_uuid),
+        )
+    except DeliveryAPIError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc),
+        )
+
+    catalog = normalize_delivery_catalog(menu_raw, groups_raw)
+    return _delivery_catalog_view(catalog)
+
+
 @router.get("/admin/api/delivery/orders")
 async def delivery_orders(
     request: Request,
@@ -282,21 +329,40 @@ async def reconcile_order(order_uuid: UUID, request: Request):
         }
 
     if attempt.get("order_type") == "delivery":
+        delivery = _delivery_client()
+        known_external_uuid = attempt.get("external_uuid")
+        candidate_uuid = known_external_uuid or str(order_uuid)
         try:
-            result = await _delivery_client().order(str(order_uuid))
+            result = await delivery.order(candidate_uuid)
         except DeliveryAPIError as exc:
-            if exc.status_code == 404:
+            if exc.status_code != 404:
+                raise HTTPException(status_code=502, detail=str(exc))
+            if known_external_uuid:
                 raise HTTPException(
                     status_code=409,
                     detail="Заказ не найден в Delivery API. Статус не изменён.",
                 )
-            raise HTTPException(status_code=502, detail=str(exc))
+            # Заказ создаётся без order.uuid, поэтому при неоднозначной
+            # отправке ищем его в списке по внутреннему маркеру в комментарии.
+            try:
+                orders_result = await delivery.orders()
+            except DeliveryAPIError as list_exc:
+                raise HTTPException(status_code=502, detail=str(list_exc))
+            found_order = find_delivery_order_in_list(
+                orders_result, str(order_uuid)
+            )
+            if not found_order:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Заказ не найден в Delivery API. Статус не изменён.",
+                )
+            result = {"order": found_order}
 
         external_uuid, external_number, _, _ = extract_delivery_order_result(result)
         update_attempt(
             str(order_uuid),
             "sent",
-            external_uuid=external_uuid or str(order_uuid),
+            external_uuid=external_uuid or candidate_uuid,
             external_number=external_number,
         )
         return {
@@ -347,6 +413,12 @@ class CatalogSettingsBody(BaseModel):
     visible_products: list[str] = Field(default_factory=list, max_length=5000)
     hidden_categories: list[str] = Field(default_factory=list, max_length=5000)
     category_order: list[str] = Field(default_factory=list, max_length=5000)
+
+
+class DeliveryCatalogSettingsBody(BaseModel):
+    hidden_groups: list[str] = Field(default_factory=list, max_length=5000)
+    hidden_products: list[str] = Field(default_factory=list, max_length=5000)
+    group_order: list[str] = Field(default_factory=list, max_length=5000)
 
 
 def _category_ids(item: dict[str, Any]) -> list[str]:
@@ -447,6 +519,101 @@ def _load_settings() -> tuple[set[str], set[str], dict[str, int]]:
     return visible_products, hidden_categories, order
 
 
+def _load_delivery_settings() -> tuple[set[str], set[str], dict[str, int]]:
+    with _connect() as db:
+        hidden_products = {
+            row["product_uuid"] for row in
+            db.execute("SELECT product_uuid FROM delivery_hidden_products")
+        }
+        hidden_groups = {
+            row["group_uuid"] for row in
+            db.execute("SELECT group_uuid FROM delivery_hidden_groups")
+        }
+        order = {
+            row["group_uuid"]: row["position"] for row in
+            db.execute("SELECT group_uuid, position FROM delivery_group_order")
+        }
+    return hidden_products, hidden_groups, order
+
+
+def _sort_delivery_groups(
+    groups: list[dict[str, Any]],
+    order: dict[str, int],
+) -> list[dict[str, Any]]:
+    indexed = list(enumerate(groups))
+    indexed.sort(
+        key=lambda pair: (
+            order.get(str(pair[1].get("uuid")), 10**9),
+            pair[0],
+        )
+    )
+    return [group for _, group in indexed]
+
+
+def _delivery_catalog_view(raw: list[dict[str, Any]]) -> dict[str, Any]:
+    """Каталог Delivery API для админки: все доступные группы и товары."""
+    hidden_products, hidden_groups, order = _load_delivery_settings()
+    items = [item for item in (raw or []) if isinstance(item, dict)]
+    categories: list[dict[str, Any]] = []
+    by_uuid: dict[str, dict[str, Any]] = {}
+
+    for item in items:
+        if item.get("group") is not True or not item.get("uuid"):
+            continue
+        group_uuid = str(item["uuid"])
+        category = {
+            "uuid": group_uuid,
+            "name": item.get("name") or item.get("fullname") or "Категория",
+            "visible": group_uuid not in hidden_groups,
+            "products": [],
+        }
+        categories.append(category)
+        by_uuid[group_uuid] = category
+
+    for item in items:
+        if item.get("group") is True or not item.get("uuid"):
+            continue
+        product_uuid = str(item["uuid"])
+        category = by_uuid.get(str(item.get("parentUuid") or ""))
+        if not category:
+            continue
+        category["products"].append({
+            "uuid": product_uuid,
+            "name": item.get("name") or item.get("fullname") or "Товар",
+            "price": item.get("price"),
+            "visible": product_uuid not in hidden_products,
+        })
+
+    return {"categories": _sort_delivery_groups(categories, order)}
+
+
+def filter_delivery_catalog(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Скрывает группы и товары, отмеченные администратором, и применяет порядок групп."""
+    hidden_products, hidden_groups, order = _load_delivery_settings()
+    items = [item for item in (raw or []) if isinstance(item, dict)]
+
+    groups = [
+        item for item in items
+        if item.get("group") is True
+        and item.get("uuid")
+        and str(item["uuid"]) not in hidden_groups
+    ]
+    group_ids = {str(group["uuid"]) for group in groups}
+
+    products = []
+    for item in items:
+        if item.get("group") is True or not item.get("uuid"):
+            continue
+        product_uuid = str(item["uuid"])
+        if product_uuid in hidden_products:
+            continue
+        if str(item.get("parentUuid") or "") not in group_ids:
+            continue
+        products.append(item)
+
+    return [*_sort_delivery_groups(groups, order), *products]
+
+
 @router.get("/admin", response_class=HTMLResponse)
 async def admin_page():
     return HTMLResponse(ADMIN_HTML)
@@ -540,6 +707,35 @@ async def save_catalog_settings(body: CatalogSettingsBody, request: Request):
         db.executemany(
             "INSERT INTO category_order(category_uuid, position) VALUES (?, ?)",
             [(str(uuid), i) for i, uuid in enumerate(body.category_order)],
+        )
+        db.commit()
+    return {"ok": True}
+
+
+@router.put("/admin/api/delivery/catalog")
+async def save_delivery_catalog_settings(
+    body: DeliveryCatalogSettingsBody,
+    request: Request,
+):
+    require_admin(request)
+    with _connect() as db:
+        db.execute("DELETE FROM delivery_hidden_groups")
+        db.executemany(
+            "INSERT INTO delivery_hidden_groups(group_uuid) VALUES (?)",
+            [(str(group_uuid),) for group_uuid in dict.fromkeys(body.hidden_groups)],
+        )
+        db.execute("DELETE FROM delivery_hidden_products")
+        db.executemany(
+            "INSERT INTO delivery_hidden_products(product_uuid) VALUES (?)",
+            [(str(product_uuid),) for product_uuid in dict.fromkeys(body.hidden_products)],
+        )
+        db.execute("DELETE FROM delivery_group_order")
+        db.executemany(
+            "INSERT INTO delivery_group_order(group_uuid, position) VALUES (?, ?)",
+            [
+                (str(group_uuid), position)
+                for position, group_uuid in enumerate(dict.fromkeys(body.group_order))
+            ],
         )
         db.commit()
     return {"ok": True}
@@ -651,12 +847,21 @@ button.secondary{background:#e9e9e9;color:#171717}button:disabled{opacity:.5;cur
 </div>
 <section id="tab-delivery">
 <div class="card">
-<h2>Интеграция Delivery API</h2>
+<h2>Меню в приложении</h2>
+<div class="muted">Отметьте группы и товары, которые показывать в Telegram Mini App. Порядок групп меняется стрелками. Если снять галочку с группы, все её товары скрываются.</div>
+<div class="row" style="margin-top:12px">
+<input id="catalogSearch" type="search" placeholder="Поиск по меню" style="flex:1;min-width:180px;margin:0">
+<button id="reloadCatalog" class="secondary" type="button">Обновить из Delivery API</button>
+<button id="saveCatalog" type="button">Сохранить</button>
+</div>
+<div id="catalogStatus" class="status"></div>
+<div id="categories"></div>
+</div>
+<div class="card">
+<h2>Диагностика Delivery API</h2>
 <div class="muted">Проверка подключения и структуры данных точки доставки. Адрес, токен и UUID точки задаются переменными DELIVERY_BASE_URL, DELIVERY_API_TOKEN и DELIVERY_STORE_UUID.</div>
 <div class="actions" style="margin-top:12px">
 <button id="deliveryStores" class="secondary" type="button">Точки доставки</button>
-<button id="deliveryMenu" class="secondary" type="button">Меню доставки</button>
-<button id="deliveryGroups" class="secondary" type="button">Группы доставки</button>
 <button id="deliveryOrders" class="secondary" type="button">Заказы доставки</button>
 </div>
 <div id="deliveryStatus" class="status"></div>
@@ -689,16 +894,107 @@ document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>selectTab(t.dataset.t
 function handleAuthError(err){
  if(err.status===401){showPanel(false);$('loginError').textContent='Сессия истекла. Войдите снова.';}
 }
+let deliveryCatalog=[];
+let catalogBusy=false;
+function setCatalogBusy(busy){
+ catalogBusy=busy;
+ ['reloadCatalog','saveCatalog','catalogSearch'].forEach(id=>{$(id).disabled=busy;});
+}
+function renderCatalog(){
+ const query=$('catalogSearch').value.trim().toLowerCase();
+ const host=$('categories');host.innerHTML='';
+ if(!deliveryCatalog.length){
+   const empty=document.createElement('div');empty.className='muted';empty.style.padding='18px 0';
+   empty.textContent='Меню пусто или ещё не загружено. Нажмите «Обновить из Delivery API».';
+   host.append(empty);return;
+ }
+ let shown=0;
+ deliveryCatalog.forEach((cat,index)=>{
+   const catName=String(cat.name||'Категория');
+   const catMatches=catName.toLowerCase().includes(query);
+   const allProducts=cat.products||[];
+   const products=allProducts.filter(p=>!query||catMatches||String(p.name||'').toLowerCase().includes(query));
+   if(query && !catMatches && !products.length)return;
+   shown++;
+   const section=document.createElement('section');section.className='category';
+   const head=document.createElement('div');head.className='cathead';
+   const toggle=document.createElement('input');toggle.type='checkbox';toggle.checked=cat.visible;toggle.title='Показывать группу';
+   toggle.addEventListener('change',()=>{cat.visible=toggle.checked;renderCatalog();});
+   const title=document.createElement('b');title.className='grow';title.textContent=catName+' ('+allProducts.length+')';
+   const up=document.createElement('button');up.className='secondary';up.type='button';up.textContent='↑';up.title='Выше';up.disabled=index===0||!!query;up.onclick=()=>moveCategory(index,-1);
+   const down=document.createElement('button');down.className='secondary';down.type='button';down.textContent='↓';down.title='Ниже';down.disabled=index===deliveryCatalog.length-1||!!query;down.onclick=()=>moveCategory(index,1);
+   head.append(toggle,title,up,down);section.append(head);
+   const list=document.createElement('div');list.className='products';
+   if(!products.length){
+     const empty=document.createElement('div');empty.className='muted';empty.style.padding='10px 0';empty.textContent='В группе нет доступных товаров';
+     list.append(empty);
+   }
+   products.forEach(p=>{
+     const row=document.createElement('label');row.className='product';
+     if(!cat.visible)row.style.opacity='.5';
+     const cb=document.createElement('input');cb.type='checkbox';cb.checked=!!p.visible;cb.disabled=!cat.visible;
+     cb.addEventListener('change',()=>{p.visible=cb.checked;});
+     const name=document.createElement('span');name.className='name';name.textContent=p.name||'Товар';
+     const price=document.createElement('span');price.className='price muted';price.textContent=p.price==null?'':String(p.price)+' ₽';
+     row.append(cb,name,price);list.append(row);
+   });
+   section.append(list);host.append(section);
+ });
+ if(!shown){
+   const empty=document.createElement('div');empty.className='muted';empty.style.padding='18px 0';
+   empty.textContent='Ничего не найдено.';host.append(empty);
+ }
+}
+async function loadCatalog(){
+ if(catalogBusy)return;
+ const status=$('catalogStatus');setCatalogBusy(true);status.textContent='Загружаю меню из Delivery API…';
+ try{
+   const data=await api('/admin/api/delivery/catalog');
+   deliveryCatalog=data.categories||[];
+   renderCatalog();
+   const totalProducts=deliveryCatalog.reduce((sum,c)=>sum+(c.products||[]).length,0);
+   status.textContent='Загружено групп: '+deliveryCatalog.length+', товаров: '+totalProducts+'. Отметьте нужное и нажмите «Сохранить».';
+ }catch(e){
+   if(e.status===401){handleAuthError(e);}
+   else{status.textContent='Ошибка: '+e.message;}
+ }
+ finally{setCatalogBusy(false);}
+}
+async function saveCatalog(){
+ if(catalogBusy)return;
+ const status=$('catalogStatus');setCatalogBusy(true);status.textContent='Сохраняю…';
+ try{
+   const hidden_groups=deliveryCatalog.filter(c=>!c.visible).map(c=>c.uuid);
+   const hidden_products=deliveryCatalog.flatMap(c=>(c.products||[]).filter(p=>!p.visible).map(p=>p.uuid));
+   const group_order=deliveryCatalog.map(c=>c.uuid);
+   await api('/admin/api/delivery/catalog',{method:'PUT',body:JSON.stringify({hidden_groups,hidden_products,group_order})});
+   const visibleProducts=deliveryCatalog.reduce((sum,c)=>sum+(c.visible?(c.products||[]).filter(p=>p.visible).length:0),0);
+   status.textContent='Настройки сохранены. В приложении будет показано товаров: '+visibleProducts+'.';
+ }catch(e){
+   if(e.status===401){handleAuthError(e);}
+   else{status.textContent='Ошибка: '+e.message;}
+ }
+ finally{setCatalogBusy(false);}
+}
+function moveCategory(index,delta){
+ const target=index+delta;
+ if(target<0||target>=deliveryCatalog.length)return;
+ [deliveryCatalog[index],deliveryCatalog[target]]=[deliveryCatalog[target],deliveryCatalog[index]];
+ renderCatalog();
+}
+$('catalogSearch').oninput=renderCatalog;
+$('reloadCatalog').onclick=loadCatalog;
+$('saveCatalog').onclick=saveCatalog;
 $('loginForm').addEventListener('submit',async e=>{
  e.preventDefault();$('loginError').textContent='';
  try{await api('/admin/api/login',{method:'POST',body:JSON.stringify({password:$('password').value})});}
  catch(err){$('loginError').textContent=err.message;return;}
- $('password').value='';showPanel(true);selectTab('delivery');
+ $('password').value='';showPanel(true);selectTab('delivery');loadCatalog();
 });
-$('logout').onclick=async()=>{try{await api('/admin/api/logout',{method:'POST'});}finally{showPanel(false);$('orders').innerHTML='';$('ordersStatus').textContent='';$('deliveryOutput').classList.add('hidden');$('deliveryStatus').textContent='';}};
+$('logout').onclick=async()=>{try{await api('/admin/api/logout',{method:'POST'});}finally{showPanel(false);deliveryCatalog=[];$('categories').innerHTML='';$('catalogStatus').textContent='';$('catalogSearch').value='';$('orders').innerHTML='';$('ordersStatus').textContent='';$('deliveryOutput').classList.add('hidden');$('deliveryStatus').textContent='';}};
 let deliveryBusy=false;
 function setDeliveryBusy(busy){
- deliveryBusy=busy;['deliveryStores','deliveryMenu','deliveryGroups','deliveryOrders'].forEach(id=>{$(id).disabled=busy;});
+ deliveryBusy=busy;['deliveryStores','deliveryOrders'].forEach(id=>{$(id).disabled=busy;});
 }
 async function loadDelivery(title,url){
  if(deliveryBusy)return;
@@ -721,8 +1017,6 @@ async function loadDelivery(title,url){
  finally{setDeliveryBusy(false);}
 }
 $('deliveryStores').onclick=()=>loadDelivery('Точки доставки','/admin/api/delivery/stores');
-$('deliveryMenu').onclick=()=>loadDelivery('Меню доставки','/admin/api/delivery/menu');
-$('deliveryGroups').onclick=()=>loadDelivery('Группы доставки','/admin/api/delivery/groups');
 $('deliveryOrders').onclick=()=>loadDelivery('Заказы доставки','/admin/api/delivery/orders');
 const STATUS_LABELS={sending:'отправляется',sent:'отправлен',failed:'ошибка',unknown:'неизвестно'};
 function orderNode(order){
@@ -770,5 +1064,5 @@ async function reconcileOrder(orderUuid,button){
 }
 $('orderFilter').onchange=loadOrders;
 $('reloadOrders').onclick=loadOrders;
-(async()=>{try{await api('/admin/api/orders?limit=1');showPanel(true);selectTab('delivery');}catch(e){if(e.status===401){showPanel(false);return;}showPanel(true);selectTab('delivery');$('deliveryStatus').textContent='Ошибка: '+e.message;}})();
+(async()=>{try{await api('/admin/api/orders?limit=1');showPanel(true);selectTab('delivery');loadCatalog();}catch(e){if(e.status===401){showPanel(false);return;}showPanel(true);selectTab('delivery');$('catalogStatus').textContent='Ошибка: '+e.message;}})();
 </script></body></html>"""

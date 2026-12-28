@@ -6,9 +6,15 @@ from app.config import settings
 
 
 class DeliveryAPIError(RuntimeError):
-    def __init__(self, message: str, status_code: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        api_message: str | None = None,
+    ):
         super().__init__(message)
         self.status_code = status_code
+        self.api_message = api_message
 
 
 class DeliveryClient:
@@ -47,10 +53,23 @@ class DeliveryClient:
                 )
 
             if response.is_error:
+                api_message = None
+                try:
+                    error_payload = response.json()
+                except ValueError:
+                    error_payload = None
+                if isinstance(error_payload, dict):
+                    raw_message = (
+                        error_payload.get("message")
+                        or error_payload.get("detail")
+                    )
+                    if isinstance(raw_message, str) and raw_message.strip():
+                        api_message = raw_message.strip()
                 raise DeliveryAPIError(
                     f"HTTP {response.status_code}: "
                     f"{response.text[:1000]}",
                     status_code=response.status_code,
+                    api_message=api_message,
                 )
             if response.status_code == 204 or not response.content:
                 return None

@@ -239,12 +239,16 @@ def build_delivery_order(
     if not position_payloads:
         raise DeliveryOrderError("Корзина пуста", status_code=422)
 
+    # Delivery API воспринимает наличие order.uuid как обновление
+    # существующего заказа и возвращает 404, если такого заказа ещё нет.
+    # Поэтому при создании uuid не передаём, а сохраняем внутренний код
+    # в комментарии, чтобы можно было найти заказ при сверке.
     comment_parts = ["Заказ через 9Bar Online."]
     if comment:
         comment_parts.append(comment)
+    comment_parts.append(delivery_order_marker(order_uuid))
 
     order = {
-        "uuid": order_uuid,
         "store_uuid": store_uuid,
         "payment_method": payment_method,
         "delivery_at": delivery_at,
@@ -262,6 +266,24 @@ def build_delivery_order(
         "total": total,
         "items": items,
     }
+
+
+def delivery_order_marker(order_uuid: str) -> str:
+    return f"[9bar:{order_uuid}]"
+
+
+def find_delivery_order_in_list(
+    orders_result: Any,
+    order_uuid: str,
+) -> dict[str, Any] | None:
+    """Ищет заказ в ответе GET /order по uuid или внутреннему маркеру."""
+    marker = delivery_order_marker(order_uuid)
+    for order in extract_items(orders_result, "orders"):
+        if str(order.get("uuid") or "") == str(order_uuid):
+            return order
+        if marker in str(order.get("comment") or ""):
+            return order
+    return None
 
 
 def extract_delivery_order_result(

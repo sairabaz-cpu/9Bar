@@ -9,7 +9,11 @@ from zoneinfo import ZoneInfo
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 
-from app.admin_catalog import filter_public_catalog, router as admin_router
+from app.admin_catalog import (
+    filter_delivery_catalog,
+    filter_public_catalog,
+    router as admin_router,
+)
 from app.config import settings
 from app.delivery_client import DeliveryAPIError, DeliveryClient
 from app.delivery_service import (
@@ -208,7 +212,8 @@ async def get_delivery_menu(
     except DeliveryAPIError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
 
-    return normalize_delivery_catalog(menu_raw, groups_raw)
+    catalog = normalize_delivery_catalog(menu_raw, groups_raw)
+    return filter_delivery_catalog(catalog)
 
 
 class CartPosition(BaseModel):
@@ -618,9 +623,15 @@ async def _prepare_delivery_order(
 
     delivery = delivery_client()
     try:
-        menu_raw = await delivery.menu(settings.delivery_store_uuid)
+        menu_raw, groups_raw = await asyncio.gather(
+            delivery.menu(settings.delivery_store_uuid),
+            delivery.groups(settings.delivery_store_uuid),
+        )
     except DeliveryAPIError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
+
+    catalog = normalize_delivery_catalog(menu_raw, groups_raw)
+    visible_catalog = filter_delivery_catalog(catalog)
 
     try:
         prepared = build_delivery_order(
@@ -633,7 +644,7 @@ async def _prepare_delivery_order(
             payment_method=payment_method,
             delivery_at=delivery_at_ts,
             requested_positions=requested_positions,
-            menu_raw=menu_raw,
+            menu_raw=visible_catalog,
         )
     except DeliveryOrderError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
@@ -705,6 +716,37 @@ async def submit_delivery_order(
             payload["order"],
             payload["client"],
         )
+    except DeliveryAPIError as exc:
+        if (
+            exc.status_code is not None
+            and 400 <= exc.status_code < 500
+            and exc.status_code not in (408, 429)
+        ):
+            # API однозначно отклонил запрос: заказ не создан, попытку
+            # можно безопасно повторить с новым ключом после исправления.
+            update_attempt(
+                order_uuid,
+                "failed",
+                error_message=str(exc)[:1000],
+            )
+            if exc.status_code in (401, 403):
+                reason = "проверьте DELIVERY_API_TOKEN"
+            else:
+                reason = exc.api_message or str(exc)
+            raise HTTPException(
+                status_code=502,
+                detail=f"Delivery API отклонил заказ: {reason}",
+                headers={"X-Order-Attempt-Status": "failed"},
+            )
+        update_attempt(
+            order_uuid,
+            "unknown",
+            error_message=str(exc)[:1000],
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Результат отправки неизвестен. Не повторяйте заказ автоматически.",
+        )
     except Exception as exc:
         update_attempt(
             order_uuid,
@@ -760,8 +802,9 @@ async def get_order(
         )
 
     if attempt.get("order_type") == "delivery":
+        external_uuid = attempt.get("external_uuid") or str(order_uuid)
         try:
-            return await delivery_client().order(str(order_uuid))
+            return await delivery_client().order(str(external_uuid))
         except DeliveryAPIError as exc:
             raise HTTPException(status_code=502, detail=str(exc))
 

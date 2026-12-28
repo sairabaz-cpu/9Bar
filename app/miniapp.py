@@ -302,9 +302,14 @@ document.querySelector('#checkoutForm').addEventListener('submit', async e => {
   const sendResult = await requestJson(sendResponse);
 
   if (!sendResponse.ok || sendResult.sent !== true) {
-   // 409 значит, что ключ уже занят другим составом заказа:
-   // следующей попытке нужен новый ключ.
-   if (sendResponse.status === 409) {
+   // 409 — ключ занят другим составом заказа, 422 или статус failed —
+   // Delivery API однозначно отклонил заказ. Следующей попытке нужен новый ключ.
+   if (
+    sendResponse.status === 409 ||
+    sendResponse.status === 422 ||
+    sendResult.status === 'failed' ||
+    sendResponse.headers.get('X-Order-Attempt-Status') === 'failed'
+   ) {
     pendingRequestKey = null;
     pendingRequestSignature = null;
    }
